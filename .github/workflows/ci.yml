@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust-quality:
+    name: Rust fmt, clippy, test & license audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (pure Rust)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust unit & integration tests
+        run: cargo test --locked
+
+      - name: Audit permissive crate licenses
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys
+
+          ALLOWED = {
+              "MIT",
+              "Apache-2.0",
+              "Apache-2.0 WITH LLVM-exception",
+              "BSD-2-Clause",
+              "BSD-3-Clause",
+              "ISC",
+              "Zlib",
+              "Unicode-3.0",
+              "Unicode-DFS-2016",
+              "BSL-1.0",
+              "CC0-1.0",
+              "CDLA-Permissive-2.0",
+              "OpenSSL",
+          }
+          PROHIBITED = ("GPL", "AGPL", "LGPL", "SSPL", "BUSL", "Commons", "CC-BY-NC")
+
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True))
+          bad = []
+          for pkg in meta["packages"]:
+              lic = (pkg.get("license") or "").strip()
+              if not lic:
+                  if pkg.get("license_file"):
+                      continue
+                  bad.append((pkg["name"], pkg["version"], "<missing>"))
+                  continue
+              if any(tok in lic.upper() for tok in PROHIBITED):
+                  # Permit dual-licensed crates only when a permissive OR branch exists.
+                  branches = [b.strip(" ()") for b in re.split(r"\bOR\b|/", lic)]
+                  if not any(
+                      all(tok.strip(" ()") in ALLOWED for tok in re.split(r"\bAND\b", br))
+                      for br in branches
+                  ):
+                      bad.append((pkg["name"], pkg["version"], lic))
+                      continue
+              branches = [b.strip(" ()") for b in re.split(r"\bOR\b|/", lic)]
+              ok = any(
+                  all(tok.strip(" ()") in ALLOWED for tok in re.split(r"\bAND\b", br))
+                  for br in branches
+              )
+              if not ok:
+                  bad.append((pkg["name"], pkg["version"], lic))
+          if bad:
+              print("Disallowed crate licenses detected:", bad, file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified permissive licenses for {len(meta['packages'])} Cargo packages.")
+          PY
+
+  python-matrix:
+    name: Python PyO3 build & pytest (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "maturin>=1.7,<2.0" pytest numpy pandas requests
+
+      - name: Build and install wheel with maturin
+        run: |
+          maturin build --release --locked --out dist
+          python -m pip install --force-reinstall dist/*.whl
+
+      - name: Run Python compatibility test suite (strict FutureWarning check)
+        run: pytest -v -W error::FutureWarning python_tests

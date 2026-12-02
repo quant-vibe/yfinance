@@ -1,0 +1,43 @@
+[package]
+name = "quantvibe-yfinance"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+description = "Clean-room MIT-licensed Rust + PyO3 drop-in port of yfinance for Yahoo Finance market data"
+readme = "README.md"
+repository = "https://github.com/quant-vibe/yfinance"
+homepage = "https://github.com/quant-vibe/yfinance"
+keywords = ["finance", "yahoo-finance", "market-data", "yfinance", "pyo3"]
+categories = ["api-bindings", "finance"]
+
+[lib]
+name = "yfinance_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+extension-module = ["python", "pyo3/extension-module"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+chrono-tz = "0.10"
+moka = { version = "0.12", features = ["sync"] }
+percent-encoding = "2"
+pyo3 = { version = "0.23", features = ["abi3-py311"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "cookies"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

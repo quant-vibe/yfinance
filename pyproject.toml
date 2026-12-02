@@ -1,0 +1,53 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "yfinance"
+version = "1.0.0"
+description = "MIT-licensed Rust + PyO3 drop-in port of yfinance for Yahoo Finance market data"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "QuantVibe Contributors" },
+]
+keywords = ["yfinance", "yahoo-finance", "market-data", "rust", "pyo3", "quantitative-finance"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = [
+    "numpy>=1.26.0",
+    "pandas>=2.2.0",
+    "requests>=2.31.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/quant-vibe/yfinance"
+Repository = "https://github.com/quant-vibe/yfinance"
+Issues = "https://github.com/quant-vibe/yfinance/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.maturin]
+python-source = "python"
+module-name = "yfinance._core"
+features = ["extension-module"]
+bindings = "pyo3"
+strip = true
+
+[tool.pytest.ini_options]
+testpaths = ["python_tests"]
