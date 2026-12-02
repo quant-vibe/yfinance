@@ -126,6 +126,10 @@ pub async fn fetch_options(
         params.push(("date".to_string(), ep.to_string()));
     }
     let timeout = timeout_secs.map(Duration::from_secs);
-    let raw = client.get_json(&url, &params, true, false, timeout).await?;
+    let raw = match client.get_json(&url, &params, true, false, timeout).await {
+        Ok(v) => v,
+        Err(YfError::HttpStatus { status: 404, .. }) => return Ok(ParsedOptionChain::empty()),
+        Err(e) => return Err(e),
+    };
     parse_options_json(&raw)
 }

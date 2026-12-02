@@ -22,7 +22,6 @@ def screen(
     proxy: str | None = None,
 ) -> dict[str, Any]:
     """Run a Yahoo Finance screener query (`EquityQuery`/`FundQuery` or predefined screener name)."""
-    del proxy
     eff_offset = int(offset) if offset is not None else 0
     eff_size = int(size) if size is not None else (int(count) if count is not None else 25)
 
@@ -41,6 +40,7 @@ def screen(
                     sortField,
                     sortAsc,
                     15,
+                    proxy,
                 )
             except Exception as exc:
                 raise translate_core_error(exc) from None
@@ -99,6 +99,7 @@ def screen(
                 eff_user_id,
                 eff_user_id_type,
                 15,
+                proxy,
             )
         except Exception as exc:
             raise translate_core_error(exc) from None

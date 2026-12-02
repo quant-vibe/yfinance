@@ -530,3 +530,122 @@ def test_exchange_tz_date_bounds_second_precision_and_repair_cache_bypass() -> N
     chart_reqs_after = [r for r in req_log if "/v8/finance/chart/SPY" in r["path"]]
     assert len(chart_reqs_after) == 2
 
+
+def test_fast_info_lazy_shares_and_market_cap_with_gbp_subunit() -> None:
+    yf.data.YfData.cache_get.cache_clear()
+    req_log: list[dict[str, Any]] = []
+    barc_chart = _sample_chart("BARC.L")
+    barc_chart["chart"]["result"][0]["meta"]["currency"] = "GBp"
+    barc_chart["chart"]["result"][0]["meta"]["regularMarketPrice"] = 417.0
+    barc_summary = {
+        "quoteSummary": {
+            "result": [
+                {
+                    "defaultKeyStatistics": {"sharesOutstanding": {"raw": 13_246_372_687}},
+                    "price": {"marketCap": {"raw": 55_237_373_952.0}},
+                }
+            ]
+        }
+    }
+    sess = _make_replay_session(
+        chart_by_sym={"BARC.L": barc_chart},
+        summary_by_sym={"BARC.L": barc_summary},
+        request_log=req_log,
+    )
+    tk = yf.Ticker("BARC.L", session=sess)
+    fi = tk.fast_info
+
+    # Accessing last_price alone must NOT trigger a quoteSummary request.
+    assert fi["last_price"] == pytest.approx(417.0)
+    assert [r for r in req_log if "/v10/finance/quoteSummary/" in r["path"]] == []
+
+    # Accessing market_cap / shares lazily hydrates from quoteSummary in major currency.
+    assert fi["shares"] == 13_246_372_687
+    assert fi["market_cap"] == pytest.approx(55_237_373_952.0)
+    assert len([r for r in req_log if "/v10/finance/quoteSummary/" in r["path"]]) == 1
+
+
+def test_dst_bounds_per_symbol_tz_invalid_interval_calendar_and_pretty_false() -> None:
+    import datetime as dt
+    import gc
+
+    yf.data.YfData.cache_get.cache_clear()
+    req_log: list[dict[str, Any]] = []
+    summary = {
+        "quoteSummary": {
+            "result": [
+                {
+                    "calendarEvents": {
+                        "dividendDate": {"raw": 1794787200},
+                        "exDividendDate": {"raw": 1794441600},
+                        "earnings": {"earningsDate": [{"raw": 1801170000}]},
+                    }
+                }
+            ]
+        }
+    }
+    financials = {
+        "timeseries": {
+            "result": [
+                {
+                    "meta": {"type": ["annualTotalRevenue"]},
+                    "annualTotalRevenue": [
+                        {"asOfDate": "2025-09-30", "reportedValue": {"raw": 415_000_000_000.0}}
+                    ],
+                }
+            ]
+        }
+    }
+    sess = _make_replay_session(
+        chart_by_sym={"AAPL": _sample_chart("AAPL"), "0700.HK": _sample_chart("0700.HK")},
+        summary_by_sym={"AAPL": summary},
+        financials_by_sym={"AAPL": financials},
+        request_log=req_log,
+    )
+
+    # 1. DST spring-forward (nonexistent) & fall-back (ambiguous) timestamps must not crash.
+    tk = yf.Ticker("AAPL", session=sess)
+    df_dst1 = tk.history(start="2024-03-10 02:30:00", end="2024-03-15", raise_errors=True)
+    df_dst2 = tk.history(start="2024-11-03 01:30:00", end="2024-11-10", raise_errors=True)
+    assert len(df_dst1) == 3
+    assert len(df_dst2) == 3
+
+    # 2. Calendar dates must be Python datetime.date objects (matching upstream yfinance).
+    cal = tk.calendar
+    assert isinstance(cal["Dividend Date"], dt.date)
+    assert isinstance(cal["Ex-Dividend Date"], dt.date)
+    assert isinstance(cal["Earnings Date"][0], dt.date)
+
+    # 3. pretty=False must return raw camelCase metric names.
+    fin_raw = tk.get_income_stmt(freq="yearly", pretty=False)
+    assert "TotalRevenue" in fin_raw.index
+
+    # 4. Invalid interval in download() must fail fast with YFInvalidPeriodError.
+    with pytest.raises(yf.YFInvalidPeriodError):
+        yf.download("AAPL", period="5d", interval="bogus", session=sess, progress=False)
+    with pytest.raises(yf.YFInvalidPeriodError):
+        yf.download("AAPL", period="5d", interval="bogus", progress=False)
+
+    # 5. Multi-timezone download() must localize start/end per symbol's exchange timezone.
+    req_log.clear()
+    _ = yf.download(["0700.HK", "AAPL"], start="2026-11-26", end="2026-12-02", session=sess, progress=False)
+    hk_req = next(r for r in req_log if "/v8/finance/chart/0700.HK" in r["path"])
+    us_req = next(r for r in req_log if "/v8/finance/chart/AAPL" in r["path"])
+    assert int(hk_req["query"]["period1"]) == int(pd.Timestamp("2026-11-26", tz="Asia/Hong_Kong").timestamp())
+    assert int(us_req["query"]["period1"]) == int(pd.Timestamp("2026-11-26", tz="America/New_York").timestamp())
+
+    # 6. WeakKeyDictionary session cache must release GC'd sessions without leaking.
+    from yfinance import data as yf_data
+
+    ephemeral = _make_replay_session(chart_by_sym={"AAPL": _sample_chart("AAPL")})
+    yf_data.session_get_text(ephemeral, "https://query2.finance.yahoo.com/v8/finance/chart/AAPL", use_cache=True)
+    assert ephemeral in yf_data._SESSION_STATES
+    del ephemeral
+    gc.collect()
+    assert len(yf_data._SESSION_STATES) == 1  # only `sess` remains
+
+    # 7. Unreachable proxy must fail closed rather than silently bypassing the proxy.
+    with pytest.raises(yf.YFDataException):
+        yf.Ticker("AAPL", proxy="http://127.0.0.1:1").history(period="5d", timeout=2, raise_errors=True)
+
+

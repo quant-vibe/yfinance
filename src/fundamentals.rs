@@ -83,6 +83,7 @@ const CASHFLOW_KEYS: &[&str] = &[
     "NetIncomeFromContinuingOperations",
     "DepreciationAndAmortization",
     "DepreciationAmortizationDepletion",
+    "DepreciationAndAmortizationInIncomeStatement",
     "StockBasedCompensation",
     "ChangeInWorkingCapital",
     "InvestingCashFlow",
@@ -211,18 +212,34 @@ pub fn build_fundamentals_params(
         .iter()
         .map(|k| format!("{prefix}{k}"))
         .collect();
+    // Quantize period2 to end of current UTC day so repeated statement requests within the
+    // TTL cache window hit the response cache instead of busting it every second.
     let now_epoch = Utc::now().timestamp();
+    let day_end_epoch = ((now_epoch / 86_400) + 1) * 86_400;
     Ok(vec![
         ("type".to_string(), types.join(",")),
         ("period1".to_string(), "493590046".to_string()),
-        ("period2".to_string(), now_epoch.to_string()),
+        ("period2".to_string(), day_end_epoch.to_string()),
         ("merge".to_string(), "false".to_string()),
         ("padTimeSeries".to_string(), "true".to_string()),
     ])
 }
 
-/// Parse Yahoo fundamentals-timeseries JSON into [`FinancialStatementTable`].
-pub fn parse_fundamentals_json(payload: &Value) -> FinancialStatementTable {
+/// Strip the Yahoo frequency prefix (`annual`, `quarterly`, `trailing`) without adding spaces.
+pub fn yahoo_key_to_raw_name(raw_key: &str) -> String {
+    raw_key
+        .strip_prefix("annual")
+        .or_else(|| raw_key.strip_prefix("quarterly"))
+        .or_else(|| raw_key.strip_prefix("trailing"))
+        .unwrap_or(raw_key)
+        .to_string()
+}
+
+/// Parse Yahoo fundamentals-timeseries JSON into [`FinancialStatementTable`] with configurable label formatting.
+pub fn parse_fundamentals_json_with_pretty(
+    payload: &Value,
+    pretty: bool,
+) -> FinancialStatementTable {
     let Some(results) = payload
         .get("timeseries")
         .and_then(|t| t.get("result"))
@@ -252,7 +269,11 @@ pub fn parse_fundamentals_json(payload: &Value) -> FinancialStatementTable {
             continue;
         };
 
-        let label = yahoo_key_to_label(key_name);
+        let label = if pretty {
+            yahoo_key_to_label(key_name)
+        } else {
+            yahoo_key_to_raw_name(key_name)
+        };
         let date_map = rows_by_label.entry(label).or_default();
 
         for point in series {
@@ -308,12 +329,18 @@ pub fn parse_fundamentals_json(payload: &Value) -> FinancialStatementTable {
     }
 }
 
-/// Fetch and parse a financial statement via [`YahooClient`].
-pub async fn fetch_financial_statement(
+/// Parse Yahoo fundamentals-timeseries JSON into [`FinancialStatementTable`] with pretty Title Case labels.
+pub fn parse_fundamentals_json(payload: &Value) -> FinancialStatementTable {
+    parse_fundamentals_json_with_pretty(payload, true)
+}
+
+/// Fetch and parse a financial statement via [`YahooClient`] with configurable label formatting.
+pub async fn fetch_financial_statement_with_pretty(
     client: &YahooClient,
     symbol: &str,
     kind: StatementKind,
     freq: &str,
+    pretty: bool,
     timeout_secs: Option<u64>,
 ) -> Result<FinancialStatementTable, YfError> {
     let url = client.query2_url(&format!(
@@ -322,6 +349,23 @@ pub async fn fetch_financial_statement(
     ));
     let params = build_fundamentals_params(kind, freq)?;
     let timeout = timeout_secs.map(Duration::from_secs);
-    let raw = client.get_json(&url, &params, false, true, timeout).await?;
-    Ok(parse_fundamentals_json(&raw))
+    let raw = match client.get_json(&url, &params, false, true, timeout).await {
+        Ok(v) => v,
+        Err(YfError::HttpStatus { status: 404, .. }) => {
+            return Ok(FinancialStatementTable::empty());
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(parse_fundamentals_json_with_pretty(&raw, pretty))
+}
+
+/// Fetch and parse a financial statement via [`YahooClient`] with pretty Title Case labels.
+pub async fn fetch_financial_statement(
+    client: &YahooClient,
+    symbol: &str,
+    kind: StatementKind,
+    freq: &str,
+    timeout_secs: Option<u64>,
+) -> Result<FinancialStatementTable, YfError> {
+    fetch_financial_statement_with_pretty(client, symbol, kind, freq, true, timeout_secs).await
 }

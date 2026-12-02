@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import threading
 import urllib.parse
+import weakref
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from . import _core
@@ -11,9 +14,48 @@ QUERY1_BASE = "https://query1.finance.yahoo.com"
 QUERY2_BASE = "https://query2.finance.yahoo.com"
 FC_URL = "https://fc.yahoo.com"
 
+_MAX_SESSION_CACHE_ENTRIES = 256
+_MAX_FALLBACK_SESSIONS = 32
+
+
+@dataclass
+class _SessionState:
+    crumb: str | None = None
+    get_cache: OrderedDict[str, tuple[int, str]] = field(default_factory=OrderedDict)
+
+
 _CACHE_LOCK = threading.Lock()
-_SESSION_GET_CACHE: dict[tuple[int, str], tuple[int, str]] = {}
-_SESSION_CRUMBS: dict[int, str] = {}
+_SESSION_STATES: weakref.WeakKeyDictionary[Any, _SessionState] = weakref.WeakKeyDictionary()
+# Bounded fallback for custom test/mock session objects that do not support weak references
+# (e.g., classes with `__slots__` omitting `__weakref__`).
+_FALLBACK_STATES: OrderedDict[int, tuple[Any, _SessionState]] = OrderedDict()
+
+
+def _get_session_state(session: Any) -> _SessionState:
+    try:
+        state = _SESSION_STATES.get(session)
+        if state is None:
+            state = _SessionState()
+            _SESSION_STATES[session] = state
+        return state
+    except TypeError:
+        sid = id(session)
+        entry = _FALLBACK_STATES.get(sid)
+        if entry is not None and entry[0] is session:
+            _FALLBACK_STATES.move_to_end(sid)
+            return entry[1]
+        state = _SessionState()
+        _FALLBACK_STATES[sid] = (session, state)
+        while len(_FALLBACK_STATES) > _MAX_FALLBACK_SESSIONS:
+            _FALLBACK_STATES.popitem(last=False)
+        return state
+
+
+def _cache_put(state: _SessionState, key: str, value: tuple[int, str]) -> None:
+    state.get_cache[key] = value
+    state.get_cache.move_to_end(key)
+    while len(state.get_cache) > _MAX_SESSION_CACHE_ENTRIES:
+        state.get_cache.popitem(last=False)
 
 
 def _build_cache_key(url: str, params: Sequence[tuple[str, str]] | Mapping[str, Any] | None) -> str:
@@ -37,8 +79,8 @@ class _CacheGetDescriptor:
 
     def cache_clear(self) -> None:
         with _CACHE_LOCK:
-            _SESSION_GET_CACHE.clear()
-            _SESSION_CRUMBS.clear()
+            _SESSION_STATES.clear()
+            _FALLBACK_STATES.clear()
         _core.clear_cache()
 
 
@@ -53,10 +95,9 @@ class YfData:
 
 
 def _get_session_crumb(session: Any, *, timeout: float | None = None, force: bool = False) -> str:
-    sid = id(session)
     if not force:
         with _CACHE_LOCK:
-            cached = _SESSION_CRUMBS.get(sid)
+            cached = _get_session_state(session).crumb
             if cached:
                 return cached
 
@@ -75,7 +116,7 @@ def _get_session_crumb(session: Any, *, timeout: float | None = None, force: boo
     crumb = text.strip()
     if crumb:
         with _CACHE_LOCK:
-            _SESSION_CRUMBS[sid] = crumb
+            _get_session_state(session).crumb = crumb
     return crumb
 
 
@@ -95,11 +136,13 @@ def session_get_text(
         raw_items = list(params.items()) if isinstance(params, Mapping) else list(params)
         req_params = [(str(k), str(v)) for k, v in raw_items if v is not None]
 
-    cache_key = (id(session), _build_cache_key(url, req_params))
+    cache_key = _build_cache_key(url, req_params)
     if use_cache:
         with _CACHE_LOCK:
-            hit = _SESSION_GET_CACHE.get(cache_key)
+            state = _get_session_state(session)
+            hit = state.get_cache.get(cache_key)
             if hit is not None:
+                state.get_cache.move_to_end(cache_key)
                 return hit
 
     for attempt in range(2):
@@ -117,7 +160,7 @@ def session_get_text(
             raise YFRateLimitError(text or f"HTTP {status} Too Many Requests")
         if needs_crumb and attempt == 0 and status in (401, 403):
             with _CACHE_LOCK:
-                _SESSION_CRUMBS.pop(id(session), None)
+                _get_session_state(session).crumb = None
             continue
         if status == 404 and allow_404:
             return status, text
@@ -126,7 +169,7 @@ def session_get_text(
 
         if use_cache:
             with _CACHE_LOCK:
-                _SESSION_GET_CACHE[cache_key] = (status, text)
+                _cache_put(_get_session_state(session), cache_key, (status, text))
         return status, text
 
     raise YFDataException(f"Exhausted crumb retries for GET {url}")
@@ -162,7 +205,7 @@ def session_post_json(
             raise YFRateLimitError(text or f"HTTP {status} Too Many Requests")
         if needs_crumb and attempt == 0 and status in (401, 403):
             with _CACHE_LOCK:
-                _SESSION_CRUMBS.pop(id(session), None)
+                _get_session_state(session).crumb = None
             continue
         if status >= 400:
             raise YFDataException(f"HTTP {status} for {url}: {text[:240]}", status_code=status)

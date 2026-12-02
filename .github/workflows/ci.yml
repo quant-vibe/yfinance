@@ -34,10 +34,13 @@ jobs:
       - name: Run Clippy (pure Rust)
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Run Clippy (PyO3 extension-module)
+        run: cargo clippy --lib --features extension-module -- -D warnings
+
       - name: Run Rust unit & integration tests
         run: cargo test --locked
 
-      - name: Audit permissive crate licenses
+      - name: Audit permissive crate licenses (--all-features)
         run: |
           python3 - <<'PY'
           import json, re, subprocess, sys
@@ -48,6 +51,7 @@ jobs:
               "Apache-2.0 WITH LLVM-exception",
               "BSD-2-Clause",
               "BSD-3-Clause",
+              "0BSD",
               "ISC",
               "Zlib",
               "Unicode-3.0",
@@ -56,38 +60,78 @@ jobs:
               "CC0-1.0",
               "CDLA-Permissive-2.0",
               "OpenSSL",
+              "Unlicense",
           }
-          PROHIBITED = ("GPL", "AGPL", "LGPL", "SSPL", "BUSL", "Commons", "CC-BY-NC")
 
-          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True))
+          TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|/|[^\s()/]+")
+
+          def tokenize_spdx(expr: str) -> list[str]:
+              raw = TOKEN_RE.findall(expr)
+              # Re-join `<id> WITH <exception>` tokens as a single license identifier.
+              out: list[str] = []
+              i = 0
+              while i < len(raw):
+                  if i + 2 < len(raw) and raw[i + 1] == "WITH":
+                      out.append(f"{raw[i]} WITH {raw[i + 2]}")
+                      i += 3
+                  else:
+                      out.append(raw[i])
+                      i += 1
+              return out
+
+          def eval_spdx(expr: str) -> bool:
+              tokens = tokenize_spdx(expr)
+              pos = 0
+
+              def parse_or() -> bool:
+                  nonlocal pos
+                  val = parse_and()
+                  while pos < len(tokens) and tokens[pos] in ("OR", "/"):
+                      pos += 1
+                      rhs = parse_and()
+                      val = val or rhs
+                  return val
+
+              def parse_and() -> bool:
+                  nonlocal pos
+                  val = parse_atom()
+                  while pos < len(tokens) and tokens[pos] == "AND":
+                      pos += 1
+                      rhs = parse_atom()
+                      val = val and rhs
+                  return val
+
+              def parse_atom() -> bool:
+                  nonlocal pos
+                  if pos >= len(tokens):
+                      return False
+                  tok = tokens[pos]
+                  if tok == "(":
+                      pos += 1
+                      val = parse_or()
+                      if pos < len(tokens) and tokens[pos] == ")":
+                          pos += 1
+                      return val
+                  pos += 1
+                  return tok in ALLOWED
+
+              return bool(tokens) and parse_or() and pos == len(tokens)
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--all-features", "--format-version", "1"],
+                  text=True,
+              )
+          )
           bad = []
           for pkg in meta["packages"]:
               lic = (pkg.get("license") or "").strip()
-              if not lic:
-                  if pkg.get("license_file"):
-                      continue
-                  bad.append((pkg["name"], pkg["version"], "<missing>"))
-                  continue
-              if any(tok in lic.upper() for tok in PROHIBITED):
-                  # Permit dual-licensed crates only when a permissive OR branch exists.
-                  branches = [b.strip(" ()") for b in re.split(r"\bOR\b|/", lic)]
-                  if not any(
-                      all(tok.strip(" ()") in ALLOWED for tok in re.split(r"\bAND\b", br))
-                      for br in branches
-                  ):
-                      bad.append((pkg["name"], pkg["version"], lic))
-                      continue
-              branches = [b.strip(" ()") for b in re.split(r"\bOR\b|/", lic)]
-              ok = any(
-                  all(tok.strip(" ()") in ALLOWED for tok in re.split(r"\bAND\b", br))
-                  for br in branches
-              )
-              if not ok:
-                  bad.append((pkg["name"], pkg["version"], lic))
+              if not lic or not eval_spdx(lic):
+                  bad.append((pkg["name"], pkg["version"], lic or "<missing>"))
           if bad:
               print("Disallowed crate licenses detected:", bad, file=sys.stderr)
               sys.exit(1)
-          print(f"Verified permissive licenses for {len(meta['packages'])} Cargo packages.")
+          print(f"Verified permissive licenses for {len(meta['packages'])} Cargo packages (--all-features).")
           PY
 
   python-matrix:
@@ -120,7 +164,7 @@ jobs:
       - name: Build and install wheel with maturin
         run: |
           maturin build --release --locked --out dist
-          python -m pip install --force-reinstall dist/*.whl
+          python -m pip install --force-reinstall --no-deps dist/*.whl
 
       - name: Run Python compatibility test suite (strict FutureWarning check)
         run: pytest -v -W error::FutureWarning python_tests

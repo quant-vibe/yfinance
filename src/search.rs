@@ -178,7 +178,11 @@ pub async fn fetch_search(
         ("enableEnhancedTrivialQuery".to_string(), "true".to_string()),
     ];
     let timeout = timeout_secs.map(Duration::from_secs);
-    let raw = client.get_json(&url, &params, false, true, timeout).await?;
+    let raw = match client.get_json(&url, &params, false, true, timeout).await {
+        Ok(v) => v,
+        Err(YfError::HttpStatus { status: 404, .. }) => return Ok(SearchResult::empty()),
+        Err(e) => return Err(e),
+    };
     Ok(parse_search_json(&raw))
 }
 

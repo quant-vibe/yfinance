@@ -49,6 +49,13 @@ def infer_exchange_tz(symbol: str) -> str:
     return "America/New_York"
 
 
+def _localize_safe(ts: pd.Timestamp, tz_name: str) -> pd.Timestamp:
+    """Localize a naive Timestamp in `tz_name` safely across DST transitions."""
+    if ts.tzinfo is not None:
+        return ts
+    return ts.tz_localize(tz_name, ambiguous=True, nonexistent="shift_forward")
+
+
 def to_epoch_seconds(value: Any, *, tz_name: str = "America/New_York") -> int | None:
     """Convert str/date/datetime/Timestamp/int/float into UTC Unix epoch seconds.
 
@@ -61,17 +68,13 @@ def to_epoch_seconds(value: Any, *, tz_name: str = "America/New_York") -> int | 
     if isinstance(value, (int, float)):
         return int(value)
     if isinstance(value, pd.Timestamp):
-        ts = value
-        if ts.tzinfo is None:
-            ts = ts.tz_localize(tz_name)
+        ts = _localize_safe(value, tz_name)
         return int(ts.tz_convert("UTC").timestamp())
     if isinstance(value, dt.datetime):
-        ts = pd.Timestamp(value)
-        if ts.tzinfo is None:
-            ts = ts.tz_localize(tz_name)
+        ts = _localize_safe(pd.Timestamp(value), tz_name)
         return int(ts.tz_convert("UTC").timestamp())
     if isinstance(value, dt.date):
-        ts = pd.Timestamp(dt.datetime(value.year, value.month, value.day)).tz_localize(tz_name)
+        ts = _localize_safe(pd.Timestamp(dt.datetime(value.year, value.month, value.day)), tz_name)
         return int(ts.tz_convert("UTC").timestamp())
     if isinstance(value, str):
         raw = value.strip()
@@ -80,8 +83,7 @@ def to_epoch_seconds(value: Any, *, tz_name: str = "America/New_York") -> int | 
         ts = pd.Timestamp(raw)
         if pd.isna(ts):
             raise ValueError(f"Invalid date string: {value!r}")
-        if ts.tzinfo is None:
-            ts = ts.tz_localize(tz_name)
+        ts = _localize_safe(ts, tz_name)
         return int(ts.tz_convert("UTC").timestamp())
     raise TypeError(f"Unsupported date/time value: {value!r}")
 
@@ -227,6 +229,7 @@ class Ticker:
         keepna: bool = False,
         rounding: bool = False,
         timeout: float | int | None = 10,
+        proxy: str | None = None,
     ) -> dict[str, Any]:
         tz_for_bounds = str(
             self._history_metadata.get("exchangeTimezoneName") or infer_exchange_tz(self.ticker)
@@ -237,6 +240,7 @@ class Ticker:
         if eff_period is None and start_ep is None and end_ep is None:
             eff_period = "1mo"
         timeout_int = int(timeout) if timeout is not None and float(timeout) > 0 else None
+        eff_proxy = proxy if proxy is not None else self._proxy
 
         if self._session is None:
             try:
@@ -254,6 +258,7 @@ class Ticker:
                     bool(keepna),
                     bool(rounding),
                     timeout_int,
+                    eff_proxy,
                 )
             except Exception as exc:
                 raise translate_core_error(exc) from None
@@ -330,7 +335,6 @@ class Ticker:
         timeout: float | int | None = 10,
         raise_errors: bool = False,
     ) -> pd.DataFrame:
-        del proxy
         try:
             parsed = self._fetch_chart_raw(
                 period=period,
@@ -345,6 +349,7 @@ class Ticker:
                 keepna=keepna,
                 rounding=rounding,
                 timeout=timeout,
+                proxy=proxy,
             )
         except YFRateLimitError:
             raise
@@ -369,10 +374,9 @@ class Ticker:
         )
 
     def get_history_metadata(self, proxy: str | None = None) -> dict[str, Any]:
-        del proxy
         if not self._history_metadata:
             try:
-                self.history(period="5d", interval="1d")
+                self.history(period="5d", interval="1d", proxy=proxy)
             except YFRateLimitError:
                 raise
             except Exception:
@@ -389,14 +393,22 @@ class Ticker:
             self._fast_info_obj = FastInfo(self)
         return self._fast_info_obj
 
-    def _fetch_quote_summary_str(self, modules: Sequence[str], timeout: float = 15.0) -> str | None:
+    def _fetch_quote_summary_str(
+        self,
+        modules: Sequence[str],
+        timeout: float = 15.0,
+        proxy: str | None = None,
+    ) -> str | None:
+        eff_proxy = proxy if proxy is not None else self._proxy
         key = tuple(modules)
-        if key in self._summary_cache:
+        if eff_proxy is None and key in self._summary_cache:
             return self._summary_cache[key]
 
         if self._session is None:
             try:
-                raw = _core.fetch_quote_summary_json_py(self.ticker, list(modules), int(timeout))
+                raw = _core.fetch_quote_summary_json_py(
+                    self.ticker, list(modules), int(timeout), eff_proxy
+                )
             except Exception as exc:
                 err = translate_core_error(exc)
                 if isinstance(err, YFRateLimitError):
@@ -404,7 +416,8 @@ class Ticker:
                 if getattr(err, "status_code", None) == 404:
                     return None
                 raise err from None
-            self._summary_cache[key] = raw
+            if eff_proxy is None:
+                self._summary_cache[key] = raw
             return raw
 
         url = f"{QUERY2_BASE}/v10/finance/quoteSummary/{_core.encode_symbol_py(self.ticker)}"
@@ -424,26 +437,29 @@ class Ticker:
         )
         if status == 404 or not text.strip():
             return None
-        self._summary_cache[key] = text
+        if eff_proxy is None:
+            self._summary_cache[key] = text
         return text
 
     def get_info(self, proxy: str | None = None) -> dict[str, Any]:
-        del proxy
-        if self._info_cache is not None:
+        eff_proxy = proxy if proxy is not None else self._proxy
+        if eff_proxy is None and self._info_cache is not None:
             return dict(self._info_cache)
 
         if self._session is None:
             try:
-                info_str = _core.fetch_info_json_py(self.ticker, 15)
+                info_str = _core.fetch_info_json_py(self.ticker, 15, eff_proxy)
             except Exception as exc:
                 raise translate_core_error(exc) from None
             info = json.loads(info_str)
-            self._info_cache = info if isinstance(info, dict) else {}
-            return dict(self._info_cache)
+            out = info if isinstance(info, dict) else {}
+            if eff_proxy is None:
+                self._info_cache = out
+            return dict(out)
 
         summary_str: str | None = None
         try:
-            summary_str = self._fetch_quote_summary_str(_DEFAULT_INFO_MODULES)
+            summary_str = self._fetch_quote_summary_str(_DEFAULT_INFO_MODULES, proxy=eff_proxy)
         except YFRateLimitError:
             raise
         except Exception:
@@ -451,7 +467,9 @@ class Ticker:
 
         chart_meta_str: str | None = None
         try:
-            parsed = self._fetch_chart_raw(period="5d", interval="1d", actions=False, auto_adjust=False)
+            parsed = self._fetch_chart_raw(
+                period="5d", interval="1d", actions=False, auto_adjust=False, proxy=eff_proxy
+            )
             if parsed.get("timestamps"):
                 chart_meta_str = parsed.get("meta_json")
         except YFRateLimitError:
@@ -461,8 +479,10 @@ class Ticker:
 
         info_str = _core.parse_info_json_py(summary_str, chart_meta_str)
         info = json.loads(info_str)
-        self._info_cache = info if isinstance(info, dict) else {}
-        return dict(self._info_cache)
+        out = info if isinstance(info, dict) else {}
+        if eff_proxy is None:
+            self._info_cache = out
+        return dict(out)
 
     @property
     def info(self) -> dict[str, Any]:
@@ -508,10 +528,16 @@ class Ticker:
     # ------------------------------------------------------------------
     # Options chains
     # ------------------------------------------------------------------
-    def _fetch_options_parsed(self, date_epoch: int | None = None) -> dict[str, Any]:
+    def _fetch_options_parsed(
+        self,
+        date_epoch: int | None = None,
+        *,
+        proxy: str | None = None,
+    ) -> dict[str, Any]:
+        eff_proxy = proxy if proxy is not None else self._proxy
         if self._session is None:
             try:
-                raw_str = _core.fetch_options_json_py(self.ticker, date_epoch, 15)
+                raw_str = _core.fetch_options_json_py(self.ticker, date_epoch, 15, eff_proxy)
             except Exception as exc:
                 raise translate_core_error(exc) from None
             return json.loads(raw_str)
@@ -543,18 +569,21 @@ class Ticker:
         return tuple(self._options_expirations.keys())
 
     def option_chain(self, date: str | None = None, proxy: str | None = None, tz: Any = None) -> Options:
-        del proxy, tz
+        del tz
         date_epoch: int | None = None
         if date is not None:
             if self._options_expirations is None:
-                _ = self.options
+                parsed_exps = self._fetch_options_parsed(None, proxy=proxy)
+                self._options_expirations = {
+                    str(iso): int(ep) for iso, ep in (parsed_exps.get("expirations") or [])
+                }
             if date not in (self._options_expirations or {}):
                 raise ValueError(
                     f"Expiration `{date}` cannot be found. Available expirations are: {list((self._options_expirations or {}).keys())}"
                 )
             date_epoch = self._options_expirations[date]
 
-        parsed = self._fetch_options_parsed(date_epoch)
+        parsed = self._fetch_options_parsed(date_epoch, proxy=proxy)
         if self._options_expirations is None and parsed.get("expirations"):
             self._options_expirations = {
                 str(iso): int(ep) for iso, ep in parsed["expirations"]
@@ -567,10 +596,20 @@ class Ticker:
     # ------------------------------------------------------------------
     # Financial statements (annual & quarterly)
     # ------------------------------------------------------------------
-    def _fetch_statement(self, kind: str, freq: str = "yearly") -> pd.DataFrame:
+    def _fetch_statement(
+        self,
+        kind: str,
+        freq: str = "yearly",
+        *,
+        pretty: bool = True,
+        proxy: str | None = None,
+    ) -> pd.DataFrame:
+        eff_proxy = proxy if proxy is not None else self._proxy
         if self._session is None:
             try:
-                tbl = _core.fetch_financials_py(self.ticker, kind, freq, 15)
+                tbl = _core.fetch_financials_py(
+                    self.ticker, kind, freq, 15, bool(pretty), eff_proxy
+                )
             except Exception as exc:
                 raise translate_core_error(exc) from None
             return _financial_table_to_dataframe(tbl)
@@ -590,20 +629,23 @@ class Ticker:
         )
         if status == 404 or not text.strip():
             return pd.DataFrame()
-        tbl = _core.parse_fundamentals_json_py(text)
+        tbl = _core.parse_fundamentals_json_py(text, bool(pretty))
         return _financial_table_to_dataframe(tbl)
 
-    def get_income_stmt(self, freq: str = "yearly", pretty: bool = True) -> pd.DataFrame:
-        del pretty
-        return self._fetch_statement("income", freq)
+    def get_income_stmt(
+        self, freq: str = "yearly", pretty: bool = True, proxy: str | None = None
+    ) -> pd.DataFrame:
+        return self._fetch_statement("income", freq, pretty=pretty, proxy=proxy)
 
-    def get_balance_sheet(self, freq: str = "yearly", pretty: bool = True) -> pd.DataFrame:
-        del pretty
-        return self._fetch_statement("balance_sheet", freq)
+    def get_balance_sheet(
+        self, freq: str = "yearly", pretty: bool = True, proxy: str | None = None
+    ) -> pd.DataFrame:
+        return self._fetch_statement("balance_sheet", freq, pretty=pretty, proxy=proxy)
 
-    def get_cashflow(self, freq: str = "yearly", pretty: bool = True) -> pd.DataFrame:
-        del pretty
-        return self._fetch_statement("cashflow", freq)
+    def get_cashflow(
+        self, freq: str = "yearly", pretty: bool = True, proxy: str | None = None
+    ) -> pd.DataFrame:
+        return self._fetch_statement("cashflow", freq, pretty=pretty, proxy=proxy)
 
     @property
     def financials(self) -> pd.DataFrame:
@@ -657,10 +699,11 @@ class Ticker:
     # News
     # ------------------------------------------------------------------
     def get_news(self, count: int = 10, tab: str = "news", proxy: str | None = None) -> list[dict[str, Any]]:
-        del tab, proxy
+        del tab
+        eff_proxy = proxy if proxy is not None else self._proxy
         if self._session is None:
             try:
-                raw_str = _core.fetch_news_json_py(self.ticker, int(count), 15)
+                raw_str = _core.fetch_news_json_py(self.ticker, int(count), 15, eff_proxy)
             except Exception as exc:
                 raise translate_core_error(exc) from None
             parsed = json.loads(raw_str)
@@ -795,7 +838,20 @@ class Ticker:
         if not raw:
             return {}
         data = json.loads(_core.parse_calendar_json_py(raw))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        for single_key in ("Dividend Date", "Ex-Dividend Date"):
+            val = data.get(single_key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                data[single_key] = dt.datetime.fromtimestamp(int(val), tz=dt.timezone.utc).date()
+        if isinstance(data.get("Earnings Date"), list):
+            data["Earnings Date"] = [
+                dt.datetime.fromtimestamp(int(v), tz=dt.timezone.utc).date()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+                else v
+                for v in data["Earnings Date"]
+            ]
+        return data
 
     @property
     def calendar(self) -> dict[str, Any]:

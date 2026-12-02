@@ -178,7 +178,23 @@ pub fn build_chart_query_params(opts: &HistoryOptions) -> Result<Vec<(String, St
     } else {
         let period = opts.period.as_deref().unwrap_or("1mo");
         let norm_period = normalize_period(period)?;
-        params.push(("range".to_string(), norm_period));
+        if norm_period == "max" {
+            // Yahoo's `/v8/finance/chart` silently downgrades `range=max` to 3-month quarterly
+            // bars regardless of `interval`. Convert `period="max"` to explicit `period1`/`period2`
+            // bounds matching Yahoo's per-interval lookback windows.
+            let now_sec = Utc::now().timestamp();
+            let p1 = match interval.as_str() {
+                "1m" => now_sec - 7 * 86_400,
+                "2m" | "5m" | "15m" | "30m" | "90m" => now_sec - 59 * 86_400,
+                "60m" | "1h" => now_sec - 729 * 86_400,
+                // 1900-01-01T00:00:00Z captures full daily/weekly/monthly history including pre-1970 indices.
+                _ => -2_208_988_800,
+            };
+            params.push(("period1".to_string(), p1.to_string()));
+            params.push(("period2".to_string(), now_sec.to_string()));
+        } else {
+            params.push(("range".to_string(), norm_period));
+        }
     }
 
     params.push(("interval".to_string(), interval));
@@ -214,14 +230,13 @@ pub async fn fetch_chart(
     parse_chart_json(symbol, &json, opts)
 }
 
-/// Fetch charts for multiple symbols concurrently using the client's semaphore.
-pub async fn fetch_charts_batch(
+/// Fetch charts for multiple symbols concurrently with per-symbol [`HistoryOptions`].
+pub async fn fetch_charts_batch_per_symbol(
     client: &YahooClient,
-    symbols: &[String],
-    opts: &HistoryOptions,
+    requests: &[(String, HistoryOptions)],
 ) -> Vec<(String, Result<ParsedChart, YfError>)> {
     let mut set = tokio::task::JoinSet::new();
-    for (idx, sym) in symbols.iter().enumerate() {
+    for (idx, (sym, opts)) in requests.iter().enumerate() {
         let c = client.clone();
         let s = sym.clone();
         let o = opts.clone();
@@ -232,7 +247,7 @@ pub async fn fetch_charts_batch(
     }
 
     let mut ordered: Vec<(usize, String, Result<ParsedChart, YfError>)> =
-        Vec::with_capacity(symbols.len());
+        Vec::with_capacity(requests.len());
     while let Some(joined) = set.join_next().await {
         if let Ok(item) = joined {
             ordered.push(item);
@@ -240,6 +255,17 @@ pub async fn fetch_charts_batch(
     }
     ordered.sort_by_key(|(idx, _, _)| *idx);
     ordered.into_iter().map(|(_, s, r)| (s, r)).collect()
+}
+
+/// Fetch charts for multiple symbols concurrently using shared [`HistoryOptions`].
+pub async fn fetch_charts_batch(
+    client: &YahooClient,
+    symbols: &[String],
+    opts: &HistoryOptions,
+) -> Vec<(String, Result<ParsedChart, YfError>)> {
+    let requests: Vec<(String, HistoryOptions)> =
+        symbols.iter().map(|s| (s.clone(), opts.clone())).collect();
+    fetch_charts_batch_per_symbol(client, &requests).await
 }
 
 /// Parse a raw Yahoo `/v8/finance/chart/{symbol}` JSON payload into [`ParsedChart`].
@@ -479,7 +505,8 @@ pub fn parse_chart_json(
 
     for i in 0..n {
         let all_nan = open[i].is_nan() && high[i].is_nan() && low[i].is_nan() && close[i].is_nan();
-        let has_action = dividends[i] != 0.0 || stock_splits[i] != 0.0 || capital_gains[i] != 0.0;
+        let has_action = opts.actions
+            && (dividends[i] != 0.0 || stock_splits[i] != 0.0 || capital_gains[i] != 0.0);
         if !opts.keepna && all_nan && !has_action {
             continue;
         }
@@ -620,8 +647,12 @@ pub fn compute_fast_info(chart: &ParsedChart, shares_override: Option<i64>) -> F
     };
 
     let shares = shares_override;
+    let subunit_scale = match currency.as_deref() {
+        Some("GBp" | "GBX" | "ZAc" | "ZAC" | "ILA" | "ILa") => 0.01,
+        _ => 1.0,
+    };
     let market_cap = match (shares, last_price) {
-        (Some(sh), Some(px)) if sh > 0 && px > 0.0 => Some((sh as f64) * px),
+        (Some(sh), Some(px)) if sh > 0 && px > 0.0 => Some((sh as f64) * px * subunit_scale),
         _ => None,
     };
 

@@ -5,7 +5,7 @@ from typing import Any, Iterable
 import pandas as pd
 
 from . import _core
-from .exceptions import YFDataException, YFRateLimitError
+from .exceptions import YFDataException, YFRateLimitError, translate_core_error
 from .ticker import Ticker, infer_exchange_tz, parsed_chart_to_dataframe, to_epoch_seconds
 
 
@@ -43,7 +43,7 @@ def download(
 
     When `session is None`, executes concurrent Rust async HTTP fetches via `yfinance._core`.
     """
-    del threads, progress, proxy
+    del threads, progress
     eff_auto_adjust = True if auto_adjust is None else bool(auto_adjust)
     eff_ignore_tz = (
         bool(ignore_tz)
@@ -58,29 +58,36 @@ def download(
     frames: dict[str, pd.DataFrame] = {}
 
     if session is None:
-        tz_for_bounds = infer_exchange_tz(symbols[0])
-        start_ep = to_epoch_seconds(start, tz_name=tz_for_bounds)
-        end_ep = to_epoch_seconds(end, tz_name=tz_for_bounds)
-        eff_period = period if (start_ep is None and end_ep is None) else None
-        if eff_period is None and start_ep is None and end_ep is None:
+        start_eps = [to_epoch_seconds(start, tz_name=infer_exchange_tz(s)) for s in symbols]
+        end_eps = [to_epoch_seconds(end, tz_name=infer_exchange_tz(s)) for s in symbols]
+        has_bounds = any(x is not None for x in start_eps) or any(x is not None for x in end_eps)
+        eff_period = period if not has_bounds else None
+        if eff_period is None and not has_bounds:
             eff_period = "1mo"
         timeout_int = int(timeout) if timeout is not None and float(timeout) > 0 else None
 
-        batch = _core.fetch_charts_batch_py(
-            symbols,
-            eff_period,
-            interval,
-            start_ep,
-            end_ep,
-            bool(prepost),
-            bool(actions),
-            eff_auto_adjust,
-            bool(back_adjust),
-            bool(repair),
-            bool(keepna),
-            bool(rounding),
-            timeout_int,
-        )
+        try:
+            batch = _core.fetch_charts_batch_py(
+                symbols,
+                eff_period,
+                interval,
+                None,
+                None,
+                bool(prepost),
+                bool(actions),
+                eff_auto_adjust,
+                bool(back_adjust),
+                bool(repair),
+                bool(keepna),
+                bool(rounding),
+                timeout_int,
+                start_eps if has_bounds else None,
+                end_eps if has_bounds else None,
+                proxy,
+            )
+        except Exception as exc:
+            raise translate_core_error(exc) from None
+
         for sym, parsed, err_msg, status_code in batch:
             if status_code == 429 or (err_msg and "429" in err_msg):
                 raise YFRateLimitError(err_msg or "429 Too Many Requests")
@@ -94,8 +101,20 @@ def download(
                 if not df.empty:
                     frames[sym] = df
     else:
+        # Validate interval & period upfront for parity with the native Rust batch path.
+        try:
+            _core.build_chart_query_params_py(
+                period if (start is None and end is None) else None,
+                interval,
+                0 if start is not None else None,
+                1 if end is not None else None,
+                bool(prepost),
+            )
+        except Exception as exc:
+            raise translate_core_error(exc) from None
+
         for sym in symbols:
-            tk = Ticker(sym, session=session)
+            tk = Ticker(sym, session=session, proxy=proxy)
             df = tk.history(
                 period=period,
                 interval=interval,
@@ -107,6 +126,7 @@ def download(
                 back_adjust=back_adjust,
                 repair=repair,
                 keepna=keepna,
+                proxy=proxy,
                 rounding=rounding,
                 timeout=timeout,
                 raise_errors=False,

@@ -439,3 +439,36 @@ pub fn parse_earnings_dates_from_summary(payload: &Value) -> Vec<Value> {
     });
     rows
 }
+
+/// Extract `(shares_outstanding, market_cap)` from a `quoteSummary` payload (`defaultKeyStatistics` + `price`).
+pub fn extract_shares_and_market_cap(payload: &Value) -> (Option<i64>, Option<f64>) {
+    let Some(root) = extract_summary_root(payload) else {
+        return (None, None);
+    };
+
+    let dks = root.get("defaultKeyStatistics").and_then(|v| v.as_object());
+    let shares = dks
+        .and_then(|m| {
+            m.get("sharesOutstanding")
+                .or_else(|| m.get("impliedSharesOutstanding"))
+        })
+        .map(unwrap_yahoo_value)
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+        .filter(|&x| x > 0);
+
+    let price_mcap = root
+        .get("price")
+        .and_then(|v| v.get("marketCap"))
+        .map(unwrap_yahoo_value)
+        .and_then(|v| v.as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0);
+
+    let detail_mcap = root
+        .get("summaryDetail")
+        .and_then(|v| v.get("marketCap"))
+        .map(unwrap_yahoo_value)
+        .and_then(|v| v.as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0);
+
+    (shares, price_mcap.or(detail_mcap))
+}

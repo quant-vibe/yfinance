@@ -28,13 +28,14 @@ class Search:
         timeout: float = 30,
         raise_errors: bool = True,
     ) -> None:
-        del include_cb, include_nav_links, include_research, include_cultural_assets, recommended, proxy
+        del include_cb, include_nav_links, include_research, include_cultural_assets, recommended
         self.query = str(query or "")
         self._max_results = int(max_results)
         self._news_count = int(news_count)
         self._lists_count = int(lists_count)
         self._enable_fuzzy_query = bool(enable_fuzzy_query)
         self._session = session
+        self._proxy = proxy
         self._timeout = float(timeout)
 
         self.quotes: list[dict[str, Any]] = []
@@ -60,6 +61,7 @@ class Search:
                     self._lists_count,
                     self._enable_fuzzy_query,
                     int(self._timeout),
+                    self._proxy,
                 )
             except Exception as exc:
                 raise translate_core_error(exc) from None

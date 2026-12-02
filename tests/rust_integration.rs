@@ -5,10 +5,12 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use yfinance_core::{
-    build_screener_post_body, compute_fast_info, execute_screen_predefined, execute_screen_query,
-    fetch_chart, fetch_charts_batch, fetch_financial_statement, fetch_options, fetch_quote_summary,
-    fetch_search, fetch_ticker_news, normalize_news_items, parse_chart_json,
-    parse_earnings_dates_from_summary, parse_fundamentals_json, parse_info_dict,
+    build_screener_post_body, chart::build_chart_query_params, compute_fast_info,
+    execute_screen_predefined, execute_screen_query, extract_shares_and_market_cap, fetch_chart,
+    fetch_charts_batch, fetch_charts_batch_per_symbol, fetch_financial_statement, fetch_options,
+    fetch_quote_summary, fetch_search, fetch_ticker_news, fundamentals::build_fundamentals_params,
+    normalize_news_items, parse_chart_json, parse_earnings_dates_from_summary,
+    parse_fundamentals_json, parse_fundamentals_json_with_pretty, parse_info_dict,
     parse_insider_transactions, parse_major_holders, parse_options_json, parse_ownership_holders,
     parse_recommendations, parse_upgrades_downgrades, yahoo_key_to_label, HistoryOptions,
     ScreenRequestOptions, ScreenerQuery, StatementKind, YahooClient, YahooClientConfig, YfError,
@@ -534,4 +536,120 @@ async fn test_loopback_http_crumb_caching_batch_and_rate_limit() {
         .await
         .unwrap();
     assert_eq!(parse_info_dict(Some(&qs), None)["shortName"], "Apple Inc.");
+
+    // 6. Per-symbol bounds batch fetch and HTTP 404 graceful empty parity
+    let per_sym = fetch_charts_batch_per_symbol(
+        &client,
+        &[
+            (
+                "AAPL".to_string(),
+                HistoryOptions {
+                    start: Some(1_730_000_000),
+                    end: Some(1_731_000_000),
+                    ..HistoryOptions::default()
+                },
+            ),
+            (
+                "0700.HK".to_string(),
+                HistoryOptions {
+                    start: Some(1_729_950_000),
+                    end: Some(1_730_950_000),
+                    ..HistoryOptions::default()
+                },
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(per_sym.len(), 2);
+    assert!(per_sym.iter().all(|(_, r)| r.is_ok()));
+}
+
+#[test]
+fn test_period_max_uses_explicit_bounds_actions_false_drops_nan_and_subunit_fast_info() {
+    // period="max" must emit period1/period2 (never range=max, which Yahoo downgrades to 3mo bars).
+    let max_1d = build_chart_query_params(&HistoryOptions {
+        period: Some("max".to_string()),
+        interval: "1d".to_string(),
+        ..HistoryOptions::default()
+    })
+    .unwrap();
+    assert!(max_1d
+        .iter()
+        .any(|(k, v)| k == "period1" && v == "-2208988800"));
+    assert!(max_1d.iter().any(|(k, _)| k == "period2"));
+    assert!(!max_1d.iter().any(|(k, _)| k == "range"));
+
+    let max_1h = build_chart_query_params(&HistoryOptions {
+        period: Some("max".to_string()),
+        interval: "1h".to_string(),
+        ..HistoryOptions::default()
+    })
+    .unwrap();
+    assert!(max_1h.iter().any(|(k, _)| k == "period1"));
+    assert!(!max_1h.iter().any(|(k, _)| k == "range"));
+
+    // All-NaN OHLC row with a dividend must be dropped when actions=false & keepna=false.
+    let nan_div_payload = json!({
+        "chart": {
+            "result": [{
+                "meta": { "exchangeTimezoneName": "America/New_York", "currency": "GBp", "regularMarketPrice": 400.0 },
+                "timestamp": [1730730600, 1730817000],
+                "events": { "dividends": { "1730817000": { "amount": 0.5, "date": 1730817000 } } },
+                "indicators": {
+                    "quote": [{
+                        "open": [400.0, null],
+                        "high": [405.0, null],
+                        "low": [395.0, null],
+                        "close": [400.0, null],
+                        "volume": [1000, null]
+                    }],
+                    "adjclose": [{ "adjclose": [400.0, null] }]
+                }
+            }],
+            "error": null
+        }
+    });
+    let no_actions = parse_chart_json(
+        "BARC.L",
+        &nan_div_payload,
+        &HistoryOptions {
+            actions: false,
+            keepna: false,
+            ..HistoryOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(no_actions.timestamps.len(), 1);
+
+    // GBp subunit FastInfo market_cap must be scaled by 0.01 (GBP, not pence).
+    let fi_gbp = compute_fast_info(&no_actions, Some(10_000_000));
+    assert!((fi_gbp.market_cap.unwrap() - 40_000_000.0).abs() < 1e-6);
+
+    // Fundamentals pretty=false preserves raw camelCase metric names & period2 is day-quantized.
+    let fin_payload = json!({
+        "timeseries": {
+            "result": [{
+                "meta": { "type": ["annualTotalRevenue"] },
+                "annualTotalRevenue": [{ "asOfDate": "2025-09-30", "reportedValue": { "raw": 123.0 } }]
+            }]
+        }
+    });
+    let raw_tbl = parse_fundamentals_json_with_pretty(&fin_payload, false);
+    assert_eq!(raw_tbl.index, vec!["TotalRevenue"]);
+    let p1 = build_fundamentals_params(StatementKind::Income, "yearly").unwrap();
+    let p2 = build_fundamentals_params(StatementKind::Income, "yearly").unwrap();
+    assert_eq!(p1, p2);
+
+    // extract_shares_and_market_cap extracts sharesOutstanding + price.marketCap cleanly.
+    let qs = json!({
+        "quoteSummary": {
+            "result": [{
+                "defaultKeyStatistics": { "sharesOutstanding": { "raw": 15_000_000_000_i64 } },
+                "price": { "marketCap": { "raw": 3_000_000_000_000.0 } }
+            }]
+        }
+    });
+    let (sh, mc) = extract_shares_and_market_cap(&qs);
+    assert_eq!(sh, Some(15_000_000_000));
+    assert_eq!(mc, Some(3_000_000_000_000.0));
 }

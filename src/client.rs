@@ -402,6 +402,7 @@ fn truncate_body(body: &str) -> String {
 
 static SHARED_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static DEFAULT_CLIENT: OnceLock<YahooClient> = OnceLock::new();
+static PROXY_CLIENTS: OnceLock<Cache<String, YahooClient>> = OnceLock::new();
 
 /// Access the process-wide Tokio runtime for synchronous Rust/PyO3 calls.
 pub fn shared_runtime() -> &'static tokio::runtime::Runtime {
@@ -420,4 +421,44 @@ pub fn default_client() -> &'static YahooClient {
     DEFAULT_CLIENT.get_or_init(|| {
         YahooClient::new(YahooClientConfig::default()).expect("failed to build default YahooClient")
     })
+}
+
+fn proxy_client_cache() -> &'static Cache<String, YahooClient> {
+    PROXY_CLIENTS.get_or_init(|| {
+        Cache::builder()
+            .max_capacity(16)
+            .time_to_idle(Duration::from_secs(600))
+            .build()
+    })
+}
+
+/// Return either the default shared [`YahooClient`] or a bounded-cache proxied client.
+pub fn client_for_proxy(proxy: Option<&str>) -> Result<YahooClient, YfError> {
+    let Some(raw) = proxy else {
+        return Ok(default_client().clone());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(default_client().clone());
+    }
+    let cache = proxy_client_cache();
+    if let Some(existing) = cache.get(trimmed) {
+        return Ok(existing);
+    }
+    let created = YahooClient::new(YahooClientConfig {
+        proxy: Some(trimmed.to_string()),
+        ..YahooClientConfig::default()
+    })?;
+    cache.insert(trimmed.to_string(), created.clone());
+    Ok(created)
+}
+
+/// Clear caches across both the default client and any cached proxy clients.
+pub fn clear_all_caches() {
+    default_client().clear_cache();
+    if let Some(cache) = PROXY_CLIENTS.get() {
+        for (_, client) in cache.iter() {
+            client.clear_cache();
+        }
+    }
 }

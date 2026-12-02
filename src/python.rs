@@ -5,20 +5,22 @@ use pyo3::types::PyDict;
 use serde_json::Value;
 
 use crate::chart::{
-    build_chart_query_params, compute_fast_info, encode_symbol, fetch_chart, fetch_charts_batch,
-    parse_chart_json, FastInfoData, HistoryOptions, ParsedChart,
+    build_chart_query_params, compute_fast_info, encode_symbol, fetch_chart,
+    fetch_charts_batch_per_symbol, normalize_interval, normalize_period, parse_chart_json,
+    FastInfoData, HistoryOptions, ParsedChart,
 };
-use crate::client::{default_client, shared_runtime};
+use crate::client::{clear_all_caches, client_for_proxy, shared_runtime};
 use crate::error::YfError;
 use crate::fundamentals::{
-    build_fundamentals_params, fetch_financial_statement, parse_fundamentals_json,
-    FinancialStatementTable, StatementKind,
+    build_fundamentals_params, fetch_financial_statement_with_pretty,
+    parse_fundamentals_json_with_pretty, FinancialStatementTable, StatementKind,
 };
 use crate::options::{fetch_options, parse_options_json};
 use crate::quote_summary::{
-    fetch_quote_summary, parse_calendar, parse_earnings_dates_from_summary, parse_info_dict,
-    parse_insider_transactions, parse_major_holders, parse_ownership_holders,
-    parse_recommendations, parse_upgrades_downgrades, DEFAULT_INFO_MODULES,
+    extract_shares_and_market_cap, fetch_quote_summary, parse_calendar,
+    parse_earnings_dates_from_summary, parse_info_dict, parse_insider_transactions,
+    parse_major_holders, parse_ownership_holders, parse_recommendations, parse_upgrades_downgrades,
+    DEFAULT_INFO_MODULES,
 };
 use crate::screener::{
     build_screener_post_body, execute_screen_predefined, execute_screen_query,
@@ -30,6 +32,8 @@ create_exception!(_core, CoreRateLimitError, PyRuntimeError);
 create_exception!(_core, CoreHttpStatusError, PyRuntimeError);
 create_exception!(_core, CoreInvalidPeriodError, PyValueError);
 create_exception!(_core, CoreInvalidQueryError, PyValueError);
+
+type BatchChartResult = (String, Option<Py<PyDict>>, Option<String>, Option<u16>);
 
 fn yf_err_to_py(err: YfError) -> PyErr {
     match err {
@@ -100,7 +104,7 @@ fn financials_to_pydict(py: Python<'_>, tbl: FinancialStatementTable) -> PyResul
 
 #[pyfunction]
 fn clear_cache() {
-    default_client().clear_cache();
+    clear_all_caches();
 }
 
 #[pyfunction]
@@ -130,7 +134,7 @@ fn build_chart_query_params_py(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (symbol, period=None, interval="1d", start=None, end=None, prepost=false, actions=true, auto_adjust=true, back_adjust=false, repair=false, keepna=false, rounding=false, timeout_secs=None))]
+#[pyo3(signature = (symbol, period=None, interval="1d", start=None, end=None, prepost=false, actions=true, auto_adjust=true, back_adjust=false, repair=false, keepna=false, rounding=false, timeout_secs=None, proxy=None))]
 fn fetch_chart_py(
     py: Python<'_>,
     symbol: &str,
@@ -146,7 +150,9 @@ fn fetch_chart_py(
     keepna: bool,
     rounding: bool,
     timeout_secs: Option<u64>,
+    proxy: Option<String>,
 ) -> PyResult<Py<PyDict>> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let opts = HistoryOptions {
         period,
         interval: interval.to_string(),
@@ -163,16 +169,14 @@ fn fetch_chart_py(
     };
     let sym = symbol.to_string();
     let parsed = py
-        .allow_threads(move || {
-            shared_runtime().block_on(fetch_chart(default_client(), &sym, &opts))
-        })
+        .allow_threads(move || shared_runtime().block_on(fetch_chart(&client, &sym, &opts)))
         .map_err(yf_err_to_py)?;
     parsed_chart_to_pydict(py, parsed)
 }
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (symbols, period=None, interval="1d", start=None, end=None, prepost=false, actions=false, auto_adjust=true, back_adjust=false, repair=false, keepna=false, rounding=false, timeout_secs=None))]
+#[pyo3(signature = (symbols, period=None, interval="1d", start=None, end=None, prepost=false, actions=false, auto_adjust=true, back_adjust=false, repair=false, keepna=false, rounding=false, timeout_secs=None, starts=None, ends=None, proxy=None))]
 fn fetch_charts_batch_py(
     py: Python<'_>,
     symbols: Vec<String>,
@@ -188,23 +192,58 @@ fn fetch_charts_batch_py(
     keepna: bool,
     rounding: bool,
     timeout_secs: Option<u64>,
-) -> PyResult<Vec<(String, Option<Py<PyDict>>, Option<String>, Option<u16>)>> {
-    let opts = HistoryOptions {
-        period,
-        interval: interval.to_string(),
-        start,
-        end,
-        prepost,
-        actions,
-        auto_adjust,
-        back_adjust,
-        repair,
-        keepna,
-        rounding,
-        timeout_secs,
-    };
+    starts: Option<Vec<Option<i64>>>,
+    ends: Option<Vec<Option<i64>>>,
+    proxy: Option<String>,
+) -> PyResult<Vec<BatchChartResult>> {
+    // Validate interval and period upfront so invalid parameters fail fast instead of silently
+    // returning an empty DataFrame.
+    let norm_interval = normalize_interval(interval).map_err(yf_err_to_py)?;
+    let any_bound = start.is_some()
+        || end.is_some()
+        || starts
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|x| x.is_some()))
+        || ends.as_ref().is_some_and(|v| v.iter().any(|x| x.is_some()));
+    if !any_bound {
+        let p = period.as_deref().unwrap_or("1mo");
+        normalize_period(p).map_err(yf_err_to_py)?;
+    }
+
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
+    let mut requests = Vec::with_capacity(symbols.len());
+    for (idx, sym) in symbols.into_iter().enumerate() {
+        let sym_start = starts
+            .as_ref()
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or(start);
+        let sym_end = ends
+            .as_ref()
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or(end);
+        let opts = HistoryOptions {
+            period: if sym_start.is_none() && sym_end.is_none() {
+                period.clone()
+            } else {
+                None
+            },
+            interval: norm_interval.clone(),
+            start: sym_start,
+            end: sym_end,
+            prepost,
+            actions,
+            auto_adjust,
+            back_adjust,
+            repair,
+            keepna,
+            rounding,
+            timeout_secs,
+        };
+        requests.push((sym, opts));
+    }
+
     let results = py.allow_threads(move || {
-        shared_runtime().block_on(fetch_charts_batch(default_client(), &symbols, &opts))
+        shared_runtime().block_on(fetch_charts_batch_per_symbol(&client, &requests))
     });
 
     let mut out = Vec::with_capacity(results.len());
@@ -265,13 +304,15 @@ fn parse_chart_json_py(
 }
 
 #[pyfunction]
-#[pyo3(signature = (symbol, shares_override=None, timeout_secs=None))]
+#[pyo3(signature = (symbol, shares_override=None, timeout_secs=None, proxy=None))]
 fn fetch_fast_info_py(
     py: Python<'_>,
     symbol: &str,
     shares_override: Option<i64>,
     timeout_secs: Option<u64>,
+    proxy: Option<String>,
 ) -> PyResult<Py<PyDict>> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let sym = symbol.to_string();
     let opts = HistoryOptions {
         period: Some("1y".to_string()),
@@ -283,7 +324,7 @@ fn fetch_fast_info_py(
     };
     let fi = py
         .allow_threads(move || -> Result<FastInfoData, YfError> {
-            let chart = shared_runtime().block_on(fetch_chart(default_client(), &sym, &opts))?;
+            let chart = shared_runtime().block_on(fetch_chart(&client, &sym, &opts))?;
             Ok(compute_fast_info(&chart, shares_override))
         })
         .map_err(yf_err_to_py)?;
@@ -316,6 +357,39 @@ fn compute_fast_info_from_chart_json_py(
         })
         .map_err(yf_err_to_py)?;
     fast_info_to_pydict(py, fi)
+}
+
+#[pyfunction]
+#[pyo3(signature = (symbol, timeout_secs=None, proxy=None))]
+fn fetch_shares_and_market_cap_py(
+    py: Python<'_>,
+    symbol: &str,
+    timeout_secs: Option<u64>,
+    proxy: Option<String>,
+) -> PyResult<(Option<i64>, Option<f64>)> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
+    let sym = symbol.to_string();
+    py.allow_threads(move || -> Result<(Option<i64>, Option<f64>), YfError> {
+        let res = shared_runtime().block_on(fetch_quote_summary(
+            &client,
+            &sym,
+            &["defaultKeyStatistics", "price", "summaryDetail"],
+            timeout_secs,
+        ));
+        match res {
+            Ok(val) => Ok(extract_shares_and_market_cap(&val)),
+            Err(YfError::HttpStatus { status: 404, .. }) => Ok((None, None)),
+            Err(e) => Err(e),
+        }
+    })
+    .map_err(yf_err_to_py)
+}
+
+#[pyfunction]
+fn extract_shares_and_market_cap_json_py(raw_json: &str) -> PyResult<(Option<i64>, Option<f64>)> {
+    let val: Value =
+        serde_json::from_str(raw_json).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(extract_shares_and_market_cap(&val))
 }
 
 #[pyfunction]
@@ -366,7 +440,7 @@ fn parse_screener_response_json_py(raw_json: &str) -> PyResult<String> {
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (query_json, offset=0, size=25, sort_field="ticker", sort_asc=false, quote_type="EQUITY", user_id="", user_id_type="guid", timeout_secs=None))]
+#[pyo3(signature = (query_json, offset=0, size=25, sort_field="ticker", sort_asc=false, quote_type="EQUITY", user_id="", user_id_type="guid", timeout_secs=None, proxy=None))]
 fn fetch_screen_query_json_py(
     py: Python<'_>,
     query_json: &str,
@@ -378,7 +452,9 @@ fn fetch_screen_query_json_py(
     user_id: &str,
     user_id_type: &str,
     timeout_secs: Option<u64>,
+    proxy: Option<String>,
 ) -> PyResult<String> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let q_val: Value = serde_json::from_str(query_json)
         .map_err(|e| CoreInvalidQueryError::new_err(format!("Invalid query JSON: {e}")))?;
     let opts = ScreenRequestOptions {
@@ -393,14 +469,15 @@ fn fetch_screen_query_json_py(
     };
     let result = py
         .allow_threads(move || {
-            shared_runtime().block_on(execute_screen_query(default_client(), &q_val, &opts))
+            shared_runtime().block_on(execute_screen_query(&client, &q_val, &opts))
         })
         .map_err(yf_err_to_py)?;
     serde_json::to_string(&result).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
 #[pyfunction]
-#[pyo3(signature = (scr_id, count=25, offset=0, sort_field=None, sort_asc=None, timeout_secs=None))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (scr_id, count=25, offset=0, sort_field=None, sort_asc=None, timeout_secs=None, proxy=None))]
 fn fetch_screen_predefined_json_py(
     py: Python<'_>,
     scr_id: &str,
@@ -409,12 +486,14 @@ fn fetch_screen_predefined_json_py(
     sort_field: Option<String>,
     sort_asc: Option<bool>,
     timeout_secs: Option<u64>,
+    proxy: Option<String>,
 ) -> PyResult<String> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let id = scr_id.to_string();
     let result = py
         .allow_threads(move || {
             shared_runtime().block_on(execute_screen_predefined(
-                default_client(),
+                &client,
                 &id,
                 count,
                 offset,
@@ -428,36 +507,38 @@ fn fetch_screen_predefined_json_py(
 }
 
 #[pyfunction]
-#[pyo3(signature = (symbol, modules, timeout_secs=None))]
+#[pyo3(signature = (symbol, modules, timeout_secs=None, proxy=None))]
 fn fetch_quote_summary_json_py(
     py: Python<'_>,
     symbol: &str,
     modules: Vec<String>,
     timeout_secs: Option<u64>,
+    proxy: Option<String>,
 ) -> PyResult<String> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let sym = symbol.to_string();
     let val = py
         .allow_threads(move || {
             let refs: Vec<&str> = modules.iter().map(String::as_str).collect();
-            shared_runtime().block_on(fetch_quote_summary(
-                default_client(),
-                &sym,
-                &refs,
-                timeout_secs,
-            ))
+            shared_runtime().block_on(fetch_quote_summary(&client, &sym, &refs, timeout_secs))
         })
         .map_err(yf_err_to_py)?;
     serde_json::to_string(&val).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
 #[pyfunction]
-#[pyo3(signature = (symbol, timeout_secs=None))]
-fn fetch_info_json_py(py: Python<'_>, symbol: &str, timeout_secs: Option<u64>) -> PyResult<String> {
+#[pyo3(signature = (symbol, timeout_secs=None, proxy=None))]
+fn fetch_info_json_py(
+    py: Python<'_>,
+    symbol: &str,
+    timeout_secs: Option<u64>,
+    proxy: Option<String>,
+) -> PyResult<String> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let sym = symbol.to_string();
     let merged = py
         .allow_threads(move || -> Result<Value, YfError> {
             shared_runtime().block_on(async {
-                let c = default_client();
                 let chart_opts = HistoryOptions {
                     period: Some("5d".to_string()),
                     interval: "1d".to_string(),
@@ -467,8 +548,8 @@ fn fetch_info_json_py(py: Python<'_>, symbol: &str, timeout_secs: Option<u64>) -
                     ..HistoryOptions::default()
                 };
                 let (summary_res, chart_res) = tokio::join!(
-                    fetch_quote_summary(c, &sym, DEFAULT_INFO_MODULES, timeout_secs),
-                    fetch_chart(c, &sym, &chart_opts),
+                    fetch_quote_summary(&client, &sym, DEFAULT_INFO_MODULES, timeout_secs),
+                    fetch_chart(&client, &sym, &chart_opts),
                 );
                 if let Err(e) = &summary_res {
                     if e.is_rate_limit() {
@@ -486,9 +567,20 @@ fn fetch_info_json_py(py: Python<'_>, symbol: &str, timeout_secs: Option<u64>) -
                         });
                     }
                 }
-                let summary_val = summary_res.ok();
-                let chart_meta = chart_res.ok().map(|ch| ch.meta);
-                Ok(parse_info_dict(summary_val.as_ref(), chart_meta.as_ref()))
+                match (summary_res, chart_res) {
+                    (Err(s_err), Err(c_err)) => {
+                        if s_err.status_code() == Some(404) && c_err.status_code() == Some(404) {
+                            Ok(Value::Object(serde_json::Map::new()))
+                        } else {
+                            Err(s_err)
+                        }
+                    }
+                    (s_res, c_res) => {
+                        let summary_val = s_res.ok();
+                        let chart_meta = c_res.ok().map(|ch| ch.meta);
+                        Ok(parse_info_dict(summary_val.as_ref(), chart_meta.as_ref()))
+                    }
+                }
             })
         })
         .map_err(yf_err_to_py)?;
@@ -576,32 +668,41 @@ fn build_fundamentals_params_py(kind: &str, freq: &str) -> PyResult<Vec<(String,
 }
 
 #[pyfunction]
-fn parse_fundamentals_json_py(py: Python<'_>, raw_json: &str) -> PyResult<Py<PyDict>> {
+#[pyo3(signature = (raw_json, pretty=true))]
+fn parse_fundamentals_json_py(
+    py: Python<'_>,
+    raw_json: &str,
+    pretty: bool,
+) -> PyResult<Py<PyDict>> {
     let val: Value =
         serde_json::from_str(raw_json).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    let tbl = parse_fundamentals_json(&val);
+    let tbl = parse_fundamentals_json_with_pretty(&val, pretty);
     financials_to_pydict(py, tbl)
 }
 
 #[pyfunction]
-#[pyo3(signature = (symbol, kind, freq="yearly", timeout_secs=None))]
+#[pyo3(signature = (symbol, kind, freq="yearly", timeout_secs=None, pretty=true, proxy=None))]
 fn fetch_financials_py(
     py: Python<'_>,
     symbol: &str,
     kind: &str,
     freq: &str,
     timeout_secs: Option<u64>,
+    pretty: bool,
+    proxy: Option<String>,
 ) -> PyResult<Py<PyDict>> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let sk = StatementKind::parse(kind).map_err(yf_err_to_py)?;
     let sym = symbol.to_string();
     let fr = freq.to_string();
     let tbl = py
         .allow_threads(move || {
-            shared_runtime().block_on(fetch_financial_statement(
-                default_client(),
+            shared_runtime().block_on(fetch_financial_statement_with_pretty(
+                &client,
                 &sym,
                 sk,
                 &fr,
+                pretty,
                 timeout_secs,
             ))
         })
@@ -610,22 +711,19 @@ fn fetch_financials_py(
 }
 
 #[pyfunction]
-#[pyo3(signature = (symbol, date_epoch=None, timeout_secs=None))]
+#[pyo3(signature = (symbol, date_epoch=None, timeout_secs=None, proxy=None))]
 fn fetch_options_json_py(
     py: Python<'_>,
     symbol: &str,
     date_epoch: Option<i64>,
     timeout_secs: Option<u64>,
+    proxy: Option<String>,
 ) -> PyResult<String> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let sym = symbol.to_string();
     let parsed = py
         .allow_threads(move || {
-            shared_runtime().block_on(fetch_options(
-                default_client(),
-                &sym,
-                date_epoch,
-                timeout_secs,
-            ))
+            shared_runtime().block_on(fetch_options(&client, &sym, date_epoch, timeout_secs))
         })
         .map_err(yf_err_to_py)?;
     serde_json::to_string(&parsed).map_err(|e| PyRuntimeError::new_err(e.to_string()))
@@ -640,7 +738,8 @@ fn parse_options_json_py(raw_json: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (query, max_results=8, news_count=8, lists_count=8, enable_fuzzy_query=false, timeout_secs=None))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (query, max_results=8, news_count=8, lists_count=8, enable_fuzzy_query=false, timeout_secs=None, proxy=None))]
 fn fetch_search_json_py(
     py: Python<'_>,
     query: &str,
@@ -649,12 +748,14 @@ fn fetch_search_json_py(
     lists_count: usize,
     enable_fuzzy_query: bool,
     timeout_secs: Option<u64>,
+    proxy: Option<String>,
 ) -> PyResult<String> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let q = query.to_string();
     let res = py
         .allow_threads(move || {
             shared_runtime().block_on(fetch_search(
-                default_client(),
+                &client,
                 &q,
                 max_results,
                 news_count,
@@ -676,22 +777,19 @@ fn parse_search_json_py(raw_json: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (symbol, count=10, timeout_secs=None))]
+#[pyo3(signature = (symbol, count=10, timeout_secs=None, proxy=None))]
 fn fetch_news_json_py(
     py: Python<'_>,
     symbol: &str,
     count: usize,
     timeout_secs: Option<u64>,
+    proxy: Option<String>,
 ) -> PyResult<String> {
+    let client = client_for_proxy(proxy.as_deref()).map_err(yf_err_to_py)?;
     let sym = symbol.to_string();
     let rows = py
         .allow_threads(move || {
-            shared_runtime().block_on(fetch_ticker_news(
-                default_client(),
-                &sym,
-                count,
-                timeout_secs,
-            ))
+            shared_runtime().block_on(fetch_ticker_news(&client, &sym, count, timeout_secs))
         })
         .map_err(yf_err_to_py)?;
     serde_json::to_string(&rows).map_err(|e| PyRuntimeError::new_err(e.to_string()))
@@ -727,6 +825,8 @@ pub fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_chart_json_py, m)?)?;
     m.add_function(wrap_pyfunction!(fetch_fast_info_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_fast_info_from_chart_json_py, m)?)?;
+    m.add_function(wrap_pyfunction!(fetch_shares_and_market_cap_py, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_shares_and_market_cap_json_py, m)?)?;
     m.add_function(wrap_pyfunction!(validate_screener_query_py, m)?)?;
     m.add_function(wrap_pyfunction!(build_screener_post_body_py, m)?)?;
     m.add_function(wrap_pyfunction!(parse_screener_response_json_py, m)?)?;
