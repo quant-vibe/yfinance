@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -6,6 +7,7 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGEN
 use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::sync::{RwLock, Semaphore};
+use url::Url;
 
 use crate::error::YfError;
 
@@ -16,8 +18,94 @@ pub const DEFAULT_FC_URL: &str = "https://fc.yahoo.com";
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0";
 
+/// Mask a secret keeping at most 1/4 of characters (capped at 4) as a suffix (`***xxxx`).
+fn mask_secret_tail(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    let keep = (chars.len() / 4).min(4);
+    if keep == 0 {
+        "***".to_string()
+    } else {
+        let tail: String = chars[chars.len() - keep..].iter().collect();
+        format!("***{tail}")
+    }
+}
+
+/// Scrub embedded `user:pass@` userinfo inside any URL-like substrings in diagnostic text.
+fn scrub_embedded_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0usize;
+    while let Some(rel_scheme) = text[idx..].find("://") {
+        let scheme_end = idx + rel_scheme + 3;
+        out.push_str(&text[idx..scheme_end]);
+        let rest = &text[scheme_end..];
+        let auth_end = rest
+            .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some((_, pass)) = userinfo.split_once(':') {
+                out.push_str("***:");
+                out.push_str(&mask_secret_tail(pass));
+            } else {
+                out.push_str("***");
+            }
+            out.push('@');
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        idx = scheme_end + auth_end;
+    }
+    out.push_str(&text[idx..]);
+    out
+}
+
+/// Redact any credentials embedded in a proxy or endpoint URL while keeping host/port visible.
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let masked_pass = parsed.password().map(mask_secret_tail);
+            let _ = parsed.set_username("***");
+            let _ = parsed.set_password(masked_pass.as_deref());
+            return parsed.to_string();
+        }
+        return trimmed.to_string();
+    }
+    scrub_embedded_url_userinfo(trimmed)
+}
+
+fn sanitize_error_text(raw: &str, proxy_hint: Option<&str>) -> String {
+    let mut out = raw.to_string();
+    if let Some(proxy_raw) = proxy_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let redacted_proxy = redact_proxy_url(proxy_raw);
+        out = out.replace(proxy_raw, &redacted_proxy);
+        if let Ok(parsed) = Url::parse(proxy_raw) {
+            let user = parsed.username();
+            if user.len() >= 3 {
+                out = out.replace(user, "***");
+            }
+            if let Some(pass) = parsed.password() {
+                if !pass.is_empty() {
+                    out = out.replace(pass, &mask_secret_tail(pass));
+                }
+            }
+        }
+    }
+    scrub_embedded_url_userinfo(&out)
+}
+
+fn format_reqwest_error(err: reqwest::Error, proxy_hint: Option<&str>) -> String {
+    let scrubbed = err.without_url().to_string();
+    sanitize_error_text(&scrubbed, proxy_hint)
+}
+
 /// Configuration for [`YahooClient`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct YahooClientConfig {
     pub query1_base: String,
     pub query2_base: String,
@@ -28,6 +116,23 @@ pub struct YahooClientConfig {
     pub cache_max_entries: u64,
     pub user_agent: String,
     pub proxy: Option<String>,
+}
+
+impl fmt::Debug for YahooClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_proxy = self.proxy.as_deref().map(redact_proxy_url);
+        f.debug_struct("YahooClientConfig")
+            .field("query1_base", &self.query1_base)
+            .field("query2_base", &self.query2_base)
+            .field("fc_url", &self.fc_url)
+            .field("timeout", &self.timeout)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("cache_max_entries", &self.cache_max_entries)
+            .field("user_agent", &self.user_agent)
+            .field("proxy", &redacted_proxy)
+            .finish()
+    }
 }
 
 impl Default for YahooClientConfig {
@@ -80,15 +185,23 @@ impl YahooClient {
 
         if let Some(ref proxy_url) = config.proxy {
             if !proxy_url.trim().is_empty() {
-                let proxy = reqwest::Proxy::all(proxy_url)
-                    .map_err(|e| YfError::Network(format!("Invalid proxy URL: {e}")))?;
+                let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
+                    YfError::Network(format!(
+                        "Invalid proxy URL: {}",
+                        format_reqwest_error(e, Some(proxy_url))
+                    ))
+                })?;
                 builder = builder.proxy(proxy);
             }
         }
 
-        let http = builder
-            .build()
-            .map_err(|e| YfError::Network(format!("Failed to initialize HTTP client: {e}")))?;
+        let proxy_hint = config.proxy.as_deref();
+        let http = builder.build().map_err(|e| {
+            YfError::Network(format!(
+                "Failed to initialize HTTP client: {}",
+                format_reqwest_error(e, proxy_hint)
+            ))
+        })?;
 
         let cache = Cache::builder()
             .max_capacity(config.cache_max_entries)
@@ -165,13 +278,23 @@ impl YahooClient {
             .get(&crumb_url)
             .send()
             .await
-            .map_err(|e| YfError::Network(format!("Crumb fetch failed: {e}")))?;
+            .map_err(|e| {
+                YfError::Network(format!(
+                    "Crumb fetch failed: {}",
+                    format_reqwest_error(e, self.config.proxy.as_deref())
+                ))
+            })?;
 
         let status = resp.status();
         let body = resp
             .text()
             .await
-            .map_err(|e| YfError::Network(format!("Crumb body read failed: {e}")))?;
+            .map_err(|e| {
+                YfError::Network(format!(
+                    "Crumb body read failed: {}",
+                    format_reqwest_error(e, self.config.proxy.as_deref())
+                ))
+            })?;
 
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(YfError::RateLimited {
@@ -182,7 +305,7 @@ impl YahooClient {
         if !status.is_success() {
             return Err(YfError::HttpStatus {
                 status: status.as_u16(),
-                url: crumb_url,
+                url: redact_proxy_url(&crumb_url),
                 message: truncate_body(&body),
             });
         }
@@ -236,16 +359,21 @@ impl YahooClient {
                 req = req.timeout(t);
             }
 
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| YfError::Network(format!("GET {url} failed: {e}")))?;
+            let safe_url = redact_proxy_url(url);
+            let resp = req.send().await.map_err(|e| {
+                YfError::Network(format!(
+                    "GET {safe_url} failed: {}",
+                    format_reqwest_error(e, self.config.proxy.as_deref())
+                ))
+            })?;
 
             let status = resp.status();
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| YfError::Network(format!("Reading GET {url} failed: {e}")))?;
+            let text = resp.text().await.map_err(|e| {
+                YfError::Network(format!(
+                    "Reading GET {safe_url} failed: {}",
+                    format_reqwest_error(e, self.config.proxy.as_deref())
+                ))
+            })?;
 
             if status == StatusCode::TOO_MANY_REQUESTS {
                 return Err(YfError::RateLimited {
@@ -265,7 +393,7 @@ impl YahooClient {
             if !status.is_success() {
                 return Err(YfError::HttpStatus {
                     status: status.as_u16(),
-                    url: url.to_string(),
+                    url: safe_url,
                     message: truncate_body(&text),
                 });
             }
@@ -277,7 +405,8 @@ impl YahooClient {
         }
 
         Err(YfError::Network(format!(
-            "Exhausted crumb retries for GET {url}"
+            "Exhausted crumb retries for GET {}",
+            redact_proxy_url(url)
         )))
     }
 
@@ -323,16 +452,21 @@ impl YahooClient {
                 req = req.timeout(t);
             }
 
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| YfError::Network(format!("POST {url} failed: {e}")))?;
+            let safe_url = redact_proxy_url(url);
+            let resp = req.send().await.map_err(|e| {
+                YfError::Network(format!(
+                    "POST {safe_url} failed: {}",
+                    format_reqwest_error(e, self.config.proxy.as_deref())
+                ))
+            })?;
 
             let status = resp.status();
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| YfError::Network(format!("Reading POST {url} failed: {e}")))?;
+            let text = resp.text().await.map_err(|e| {
+                YfError::Network(format!(
+                    "Reading POST {safe_url} failed: {}",
+                    format_reqwest_error(e, self.config.proxy.as_deref())
+                ))
+            })?;
 
             if status == StatusCode::TOO_MANY_REQUESTS {
                 return Err(YfError::RateLimited {
@@ -352,17 +486,18 @@ impl YahooClient {
             if !status.is_success() {
                 return Err(YfError::HttpStatus {
                     status: status.as_u16(),
-                    url: url.to_string(),
+                    url: safe_url,
                     message: truncate_body(&text),
                 });
             }
 
             return serde_json::from_str(&text)
-                .map_err(|e| YfError::Parse(format!("Invalid JSON from POST {url}: {e}")));
+                .map_err(|e| YfError::Parse(format!("Invalid JSON from POST {safe_url}: {e}")));
         }
 
         Err(YfError::Network(format!(
-            "Exhausted crumb retries for POST {url}"
+            "Exhausted crumb retries for POST {}",
+            redact_proxy_url(url)
         )))
     }
 }
@@ -460,5 +595,66 @@ pub fn clear_all_caches() {
         for (_, client) in cache.iter() {
             client.clear_cache();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_debug_redacts_proxy_credentials() {
+        let cfg = YahooClientConfig {
+            proxy: Some("http://proxy_alice:TopSecretProxyPass9876@proxy.internal:8443".to_string()),
+            ..YahooClientConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("proxy_alice"),
+            "YahooClientConfig Debug leaked proxy username: {dbg}"
+        );
+        assert!(
+            !dbg.contains("TopSecretProxyPass9876"),
+            "YahooClientConfig Debug leaked proxy password: {dbg}"
+        );
+        assert!(dbg.contains("proxy.internal:8443"));
+        assert!(dbg.contains("***"));
+    }
+
+    #[tokio::test]
+    async fn invalid_proxy_and_network_errors_scrub_url_and_proxy_credentials() {
+        let bad_cfg = YahooClientConfig {
+            proxy: Some("http://alice:CanarySecretPass1234@invalid proxy host:8080".to_string()),
+            ..YahooClientConfig::default()
+        };
+        let init_err = YahooClient::new(bad_cfg).err().expect("invalid proxy fails");
+        let init_msg = init_err.to_string();
+        assert!(!init_msg.contains("alice"), "leaked user: {init_msg}");
+        assert!(
+            !init_msg.contains("CanarySecretPass1234"),
+            "leaked password: {init_msg}"
+        );
+
+        let transport_cfg = YahooClientConfig {
+            query1_base: "http://127.0.0.1:9".to_string(),
+            proxy: Some("http://bob:CanaryProxySecret8765@127.0.0.1:9".to_string()),
+            timeout: Duration::from_millis(200),
+            ..YahooClientConfig::default()
+        };
+        let client = YahooClient::new(transport_cfg).expect("client builds");
+        let net_err = client
+            .get_text("http://127.0.0.1:9/v8/finance/chart/SPY", &[("crumb".into(), "CANARY_CRUMB_XYZ".into())], false, false, None)
+            .await
+            .unwrap_err();
+        let net_msg = net_err.to_string();
+        assert!(!net_msg.contains("bob"), "leaked proxy user: {net_msg}");
+        assert!(
+            !net_msg.contains("CanaryProxySecret8765"),
+            "leaked proxy password: {net_msg}"
+        );
+        assert!(
+            !net_msg.contains("CANARY_CRUMB_XYZ"),
+            "reqwest::Error leaked crumb query param: {net_msg}"
+        );
     }
 }
