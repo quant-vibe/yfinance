@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use crate::chart::encode_symbol;
+use crate::chart::{encode_symbol, validate_symbol};
 use crate::client::YahooClient;
 use crate::error::YfError;
 
@@ -53,6 +53,7 @@ pub async fn fetch_quote_summary(
     modules: &[&str],
     timeout_secs: Option<u64>,
 ) -> Result<Value, YfError> {
+    let symbol = validate_symbol(symbol)?;
     let url = client.query2_url(&format!(
         "/v10/finance/quoteSummary/{}",
         encode_symbol(symbol)

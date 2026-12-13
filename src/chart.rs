@@ -9,6 +9,8 @@ use serde_json::Value;
 
 use crate::client::YahooClient;
 use crate::error::YfError;
+pub use crate::ohlcv_repair::compute_fast_info;
+use crate::ohlcv_repair::repair_ohlcv;
 
 const VALID_PERIODS: &[&str] = &[
     "1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max",
@@ -125,11 +127,47 @@ pub struct FastInfoData {
     pub year_change: Option<f64>,
 }
 
+/// Validate and trim a Yahoo Finance ticker symbol, rejecting path traversal and injection chars.
+pub fn validate_symbol(symbol: &str) -> Result<&str, YfError> {
+    if symbol.chars().any(char::is_control) {
+        return Err(YfError::TickerNotFound(format!(
+            "Invalid ticker symbol '{symbol}'"
+        )));
+    }
+    let trimmed = symbol.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(YfError::TickerNotFound(format!(
+            "Invalid ticker symbol '{symbol}'"
+        )));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(YfError::TickerNotFound(format!(
+            "Invalid ticker symbol '{symbol}'"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | '%'))
+    {
+        return Err(YfError::TickerNotFound(format!(
+            "Invalid ticker symbol '{symbol}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
 pub fn encode_symbol(symbol: &str) -> String {
+    let trimmed = symbol.trim();
+    if trimmed == "." {
+        return "%2E".to_string();
+    }
+    if trimmed == ".." {
+        return "%2E%2E".to_string();
+    }
     // Keep standard ticker chars unencoded while percent-encoding `^`, `=`, `/`, spaces, etc.
     const TICKER_SET: &percent_encoding::AsciiSet =
         &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_');
-    utf8_percent_encode(symbol.trim(), TICKER_SET).to_string()
+    utf8_percent_encode(trimmed, TICKER_SET).to_string()
 }
 
 pub fn is_intraday_interval(interval: &str) -> bool {
@@ -173,6 +211,11 @@ pub fn build_chart_query_params(opts: &HistoryOptions) -> Result<Vec<(String, St
         let now_sec = Utc::now().timestamp();
         let p2 = opts.end.unwrap_or(now_sec);
         let p1 = opts.start.unwrap_or_else(|| p2 - 30 * 86_400);
+        if p1 > p2 {
+            return Err(YfError::InvalidPeriod(format!(
+                "Invalid history bounds: start ({p1}) must not exceed end ({p2})"
+            )));
+        }
         params.push(("period1".to_string(), p1.to_string()));
         params.push(("period2".to_string(), p2.to_string()));
     } else {
@@ -212,6 +255,7 @@ pub async fn fetch_chart(
     symbol: &str,
     opts: &HistoryOptions,
 ) -> Result<ParsedChart, YfError> {
+    let symbol = validate_symbol(symbol)?;
     let params = build_chart_query_params(opts)?;
     let url = client.query2_url(&format!("/v8/finance/chart/{}", encode_symbol(symbol)));
     let timeout = opts.timeout_secs.map(Duration::from_secs);
@@ -313,11 +357,21 @@ pub fn parse_chart_json(
         .unwrap_or("America/New_York")
         .to_string();
 
-    let raw_timestamps: Vec<i64> = first
-        .get("timestamp")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
-        .unwrap_or_default();
+    let ts_array = first.get("timestamp").and_then(|v| v.as_array());
+    let mut kept_indices: Vec<usize> = Vec::new();
+    let mut raw_timestamps: Vec<i64> = Vec::new();
+    let mut raw_arr_len = 0_usize;
+    if let Some(arr) = ts_array {
+        raw_arr_len = arr.len();
+        kept_indices.reserve(arr.len());
+        raw_timestamps.reserve(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(ts) = item.as_i64() {
+                kept_indices.push(idx);
+                raw_timestamps.push(ts);
+            }
+        }
+    }
 
     if raw_timestamps.is_empty() {
         let mut empty = ParsedChart::empty(symbol, intraday);
@@ -326,18 +380,34 @@ pub fn parse_chart_json(
         return Ok(empty);
     }
 
-    let n = raw_timestamps.len();
     let indicators = first.get("indicators");
     let quote = indicators
         .and_then(|ind| ind.get("quote"))
         .and_then(|q| q.as_array())
         .and_then(|arr| arr.first());
 
-    let mut open = extract_f64_vec(quote.and_then(|q| q.get("open")), n);
-    let mut high = extract_f64_vec(quote.and_then(|q| q.get("high")), n);
-    let mut low = extract_f64_vec(quote.and_then(|q| q.get("low")), n);
-    let mut close = extract_f64_vec(quote.and_then(|q| q.get("close")), n);
-    let volume = extract_f64_vec(quote.and_then(|q| q.get("volume")), n);
+    let mut open = extract_f64_vec_indexed(
+        quote.and_then(|q| q.get("open")),
+        raw_arr_len,
+        &kept_indices,
+    );
+    let mut high = extract_f64_vec_indexed(
+        quote.and_then(|q| q.get("high")),
+        raw_arr_len,
+        &kept_indices,
+    );
+    let mut low =
+        extract_f64_vec_indexed(quote.and_then(|q| q.get("low")), raw_arr_len, &kept_indices);
+    let mut close = extract_f64_vec_indexed(
+        quote.and_then(|q| q.get("close")),
+        raw_arr_len,
+        &kept_indices,
+    );
+    let mut volume = extract_f64_vec_indexed(
+        quote.and_then(|q| q.get("volume")),
+        raw_arr_len,
+        &kept_indices,
+    );
 
     let adj_opt = indicators
         .and_then(|ind| ind.get("adjclose"))
@@ -346,9 +416,23 @@ pub fn parse_chart_json(
         .and_then(|obj| obj.get("adjclose"));
 
     let mut adj_close = match adj_opt {
-        Some(arr) => extract_f64_vec(Some(arr), n),
+        Some(arr) => extract_f64_vec_indexed(Some(arr), raw_arr_len, &kept_indices),
         None => close.clone(),
     };
+
+    // Sort & deduplicate timestamps if out-of-order or duplicated (keep latest entry per timestamp).
+    if !raw_timestamps.windows(2).all(|w| w[0] < w[1]) {
+        normalize_sorted_bars(
+            &mut raw_timestamps,
+            &mut open,
+            &mut high,
+            &mut low,
+            &mut close,
+            &mut adj_close,
+            &mut volume,
+        );
+    }
+    let n = raw_timestamps.len();
 
     // Parse dividends, splits, and capital gains from `events`.
     let events = first.get("events");
@@ -426,7 +510,14 @@ pub fn parse_chart_json(
 
     // Optional price repair before adjustment.
     if opts.repair {
-        repair_ohlcv(&mut open, &mut high, &mut low, &mut close, &mut adj_close);
+        repair_ohlcv(
+            &mut open,
+            &mut high,
+            &mut low,
+            &mut close,
+            &mut adj_close,
+            &mut volume,
+        );
     }
 
     // Auto-adjust / back-adjust OHLC using adj_close / close ratio.
@@ -434,7 +525,7 @@ pub fn parse_chart_json(
         for i in 0..n {
             let c = close[i];
             let ac = adj_close[i];
-            if c.is_finite() && c != 0.0 && ac.is_finite() {
+            if c.is_finite() && c > 0.0 && ac.is_finite() && ac >= 0.0 {
                 let ratio = ac / c;
                 if open[i].is_finite() {
                     open[i] *= ratio;
@@ -452,7 +543,7 @@ pub fn parse_chart_json(
         for i in 0..n {
             let c = close[i];
             let ac = adj_close[i];
-            if c.is_finite() && c != 0.0 && ac.is_finite() {
+            if c.is_finite() && c > 0.0 && ac.is_finite() && ac >= 0.0 {
                 let ratio = ac / c;
                 if open[i].is_finite() {
                     open[i] *= ratio;
@@ -548,170 +639,58 @@ pub fn parse_chart_json(
     })
 }
 
-/// Compute [`FastInfoData`] deterministically from a 1-year daily chart payload + optional shares count.
-pub fn compute_fast_info(chart: &ParsedChart, shares_override: Option<i64>) -> FastInfoData {
-    let meta = &chart.meta;
-    let currency = meta
-        .get("currency")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let quote_type = meta
-        .get("instrumentType")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let exchange = meta
-        .get("exchangeName")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let timezone = meta
-        .get("exchangeTimezoneName")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| Some(chart.timezone.clone()));
-
-    let valid_closes: Vec<f64> = chart
-        .close
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
-    let valid_highs: Vec<f64> = chart
-        .high
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
-    let valid_lows: Vec<f64> = chart
-        .low
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
-    let valid_vols: Vec<f64> = chart
-        .volume
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .collect();
-
-    let last_price =
-        json_pos_f64(meta.get("regularMarketPrice")).or_else(|| valid_closes.last().copied());
-
-    let regular_market_previous_close = json_pos_f64(meta.get("previousClose"))
-        .or_else(|| json_pos_f64(meta.get("chartPreviousClose")))
-        .or_else(|| {
-            if valid_closes.len() >= 2 {
-                Some(valid_closes[valid_closes.len() - 2])
-            } else {
-                None
-            }
-        });
-
-    let previous_close = regular_market_previous_close;
-
-    let last_volume = json_nonneg_i64(meta.get("regularMarketVolume"))
-        .or_else(|| valid_vols.last().map(|v| *v as i64));
-
-    let open = chart
-        .open
-        .iter()
-        .rev()
-        .copied()
-        .find(|v| v.is_finite() && *v > 0.0);
-
-    let day_high =
-        json_pos_f64(meta.get("regularMarketDayHigh")).or_else(|| valid_highs.last().copied());
-    let day_low =
-        json_pos_f64(meta.get("regularMarketDayLow")).or_else(|| valid_lows.last().copied());
-
-    let fifty_day_average = tail_mean(&valid_closes, 50);
-    let two_hundred_day_average = tail_mean(&valid_closes, 200);
-    let ten_day_average_volume = tail_mean(&valid_vols, 10).map(|v| v.round() as i64);
-    let three_month_average_volume = tail_mean(&valid_vols, 63).map(|v| v.round() as i64);
-
-    let year_high = json_pos_f64(meta.get("fiftyTwoWeekHigh"))
-        .or_else(|| valid_highs.iter().copied().reduce(f64::max));
-    let year_low = json_pos_f64(meta.get("fiftyTwoWeekLow"))
-        .or_else(|| valid_lows.iter().copied().reduce(f64::min));
-
-    let year_change = if valid_closes.len() >= 2 {
-        let first = valid_closes[0];
-        let last = valid_closes[valid_closes.len() - 1];
-        if first > 0.0 {
-            Some((last - first) / first)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let shares = shares_override;
-    let subunit_scale = match currency.as_deref() {
-        Some("GBp" | "GBX" | "ZAc" | "ZAC" | "ILA" | "ILa") => 0.01,
-        _ => 1.0,
-    };
-    let market_cap = match (shares, last_price) {
-        (Some(sh), Some(px)) if sh > 0 && px > 0.0 => Some((sh as f64) * px * subunit_scale),
-        _ => None,
-    };
-
-    FastInfoData {
-        currency,
-        quote_type,
-        exchange,
-        timezone,
-        shares,
-        market_cap,
-        last_price,
-        previous_close,
-        regular_market_previous_close,
-        open,
-        day_high,
-        day_low,
-        last_volume,
-        fifty_day_average,
-        two_hundred_day_average,
-        ten_day_average_volume,
-        three_month_average_volume,
-        year_high,
-        year_low,
-        year_change,
-    }
-}
-
-fn tail_mean(vals: &[f64], window: usize) -> Option<f64> {
-    if vals.is_empty() {
-        return None;
-    }
-    let start = vals.len().saturating_sub(window);
-    let slice = &vals[start..];
-    let sum: f64 = slice.iter().sum();
-    Some(sum / (slice.len() as f64))
-}
-
-fn json_pos_f64(val: Option<&Value>) -> Option<f64> {
-    val.and_then(|v| v.as_f64())
-        .filter(|x| x.is_finite() && *x > 0.0)
-}
-
-fn json_nonneg_i64(val: Option<&Value>) -> Option<i64> {
-    val.and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-        .filter(|x| *x >= 0)
-}
-
-fn extract_f64_vec(val: Option<&Value>, len: usize) -> Vec<f64> {
-    let mut out = vec![f64::NAN; len];
+fn extract_f64_vec_indexed(
+    val: Option<&Value>,
+    raw_len: usize,
+    kept_indices: &[usize],
+) -> Vec<f64> {
+    let mut out = vec![f64::NAN; kept_indices.len()];
     if let Some(arr) = val.and_then(|v| v.as_array()) {
-        for (i, item) in arr.iter().take(len).enumerate() {
-            if let Some(f) = item.as_f64() {
-                if f.is_finite() {
-                    out[i] = f;
+        for (out_idx, &src_idx) in kept_indices.iter().enumerate() {
+            if src_idx < raw_len {
+                if let Some(f) = arr.get(src_idx).and_then(|item| item.as_f64()) {
+                    if f.is_finite() {
+                        out[out_idx] = f;
+                    }
                 }
             }
         }
     }
     out
+}
+
+fn normalize_sorted_bars(
+    timestamps: &mut Vec<i64>,
+    open: &mut Vec<f64>,
+    high: &mut Vec<f64>,
+    low: &mut Vec<f64>,
+    close: &mut Vec<f64>,
+    adj_close: &mut Vec<f64>,
+    volume: &mut Vec<f64>,
+) {
+    let mut order: Vec<(i64, usize)> = timestamps
+        .iter()
+        .enumerate()
+        .map(|(i, &ts)| (ts, i))
+        .collect();
+    order.sort_by_key(|&(ts, idx)| (ts, idx));
+
+    let mut dedup_idx: Vec<usize> = Vec::with_capacity(order.len());
+    for i in 0..order.len() {
+        if i + 1 < order.len() && order[i].0 == order[i + 1].0 {
+            continue;
+        }
+        dedup_idx.push(order[i].1);
+    }
+
+    let reorder_f64 = |src: &Vec<f64>| -> Vec<f64> { dedup_idx.iter().map(|&i| src[i]).collect() };
+    *timestamps = dedup_idx.iter().map(|&i| timestamps[i]).collect();
+    *open = reorder_f64(open);
+    *high = reorder_f64(high);
+    *low = reorder_f64(low);
+    *close = reorder_f64(close);
+    *adj_close = reorder_f64(adj_close);
+    *volume = reorder_f64(volume);
 }
 
 fn epoch_to_local_date(epoch: i64, tz: Tz) -> Option<NaiveDate> {
@@ -758,13 +737,15 @@ fn extract_split_map(obj: Option<&Value>, tz: Tz) -> (HashMap<i64, f64>, HashMap
             let num = v.get("numerator").and_then(|x| x.as_f64());
             let den = v.get("denominator").and_then(|x| x.as_f64());
             let ratio = match (num, den) {
-                (Some(n), Some(d)) if n.is_finite() && d.is_finite() && d > 0.0 => Some(n / d),
+                (Some(n), Some(d)) if n.is_finite() && d.is_finite() && n > 0.0 && d > 0.0 => {
+                    Some(n / d)
+                }
                 _ => v.get("splitRatio").and_then(|s| s.as_str()).and_then(|s| {
                     let parts: Vec<&str> = s.split(':').collect();
                     if parts.len() == 2 {
                         let a: f64 = parts[0].trim().parse().ok()?;
                         let b: f64 = parts[1].trim().parse().ok()?;
-                        if b > 0.0 {
+                        if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 {
                             Some(a / b)
                         } else {
                             None
@@ -785,75 +766,4 @@ fn extract_split_map(obj: Option<&Value>, tz: Tz) -> (HashMap<i64, f64>, HashMap
         }
     }
     (by_ts, by_date)
-}
-
-/// Deterministic OHLCV repair for common Yahoo Finance feed glitches:
-/// 1. Isolated 100x currency subunit spikes (e.g., GBp vs GBP).
-/// 2. Missing/zero individual Open/High/Low fields when Close is valid.
-/// 3. Inverted High/Low envelopes relative to Open/Close.
-fn repair_ohlcv(
-    open: &mut [f64],
-    high: &mut [f64],
-    low: &mut [f64],
-    close: &mut [f64],
-    adj_close: &mut [f64],
-) {
-    let n = close.len();
-    if n == 0 {
-        return;
-    }
-
-    // 1. Detect isolated 100x spikes on close relative to immediate neighbors.
-    if n >= 3 {
-        for i in 1..(n - 1) {
-            let prev = close[i - 1];
-            let cur = close[i];
-            let next = close[i + 1];
-            if prev.is_finite()
-                && next.is_finite()
-                && cur.is_finite()
-                && prev > 0.0
-                && next > 0.0
-                && cur > 0.0
-            {
-                let ref_px = 0.5 * (prev + next);
-                let ratio = cur / ref_px;
-                if (70.0..=140.0).contains(&ratio) {
-                    open[i] /= 100.0;
-                    high[i] /= 100.0;
-                    low[i] /= 100.0;
-                    close[i] /= 100.0;
-                    adj_close[i] /= 100.0;
-                } else if (0.007..=0.014).contains(&ratio) {
-                    open[i] *= 100.0;
-                    high[i] *= 100.0;
-                    low[i] *= 100.0;
-                    close[i] *= 100.0;
-                    adj_close[i] *= 100.0;
-                }
-            }
-        }
-    }
-
-    // 2. Repair zero/missing single fields and envelope inversions.
-    for i in 0..n {
-        let c = close[i];
-        if !c.is_finite() || c <= 0.0 {
-            continue;
-        }
-        if !open[i].is_finite() || open[i] <= 0.0 {
-            open[i] = c;
-        }
-        let max_oc = open[i].max(c);
-        let min_oc = open[i].min(c);
-        if !high[i].is_finite() || high[i] <= 0.0 || high[i] < max_oc {
-            high[i] = max_oc;
-        }
-        if !low[i].is_finite() || low[i] <= 0.0 || low[i] > min_oc {
-            low[i] = min_oc;
-        }
-        if !adj_close[i].is_finite() || adj_close[i] <= 0.0 {
-            adj_close[i] = c;
-        }
-    }
 }

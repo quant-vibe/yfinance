@@ -4,7 +4,7 @@ use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::chart::encode_symbol;
+use crate::chart::{encode_symbol, validate_symbol};
 use crate::client::YahooClient;
 use crate::error::YfError;
 
@@ -120,6 +120,7 @@ pub async fn fetch_options(
     date_epoch: Option<i64>,
     timeout_secs: Option<u64>,
 ) -> Result<ParsedOptionChain, YfError> {
+    let symbol = validate_symbol(symbol)?;
     let url = client.query2_url(&format!("/v7/finance/options/{}", encode_symbol(symbol)));
     let mut params = Vec::new();
     if let Some(ep) = date_epoch {

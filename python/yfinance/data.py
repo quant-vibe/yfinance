@@ -26,7 +26,7 @@ class _SessionState:
 
 _CACHE_LOCK = threading.Lock()
 _SESSION_STATES: weakref.WeakKeyDictionary[Any, _SessionState] = weakref.WeakKeyDictionary()
-# Bounded fallback for custom test/mock session objects that do not support weak references
+# Bounded fallback for custom test session objects that do not support weak references
 # (e.g., classes with `__slots__` omitting `__weakref__`).
 _FALLBACK_STATES: OrderedDict[int, tuple[Any, _SessionState]] = OrderedDict()
 

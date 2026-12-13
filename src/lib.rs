@@ -7,6 +7,7 @@ pub mod chart;
 pub mod client;
 pub mod error;
 pub mod fundamentals;
+mod ohlcv_repair;
 pub mod options;
 pub mod quote_summary;
 pub mod screener;

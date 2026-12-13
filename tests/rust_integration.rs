@@ -16,7 +16,7 @@ use yfinance_core::{
     ScreenRequestOptions, ScreenerQuery, StatementKind, YahooClient, YahooClientConfig, YfError,
 };
 
-async fn start_mock_server<F>(handler: F) -> String
+async fn start_loopback_server<F>(handler: F) -> String
 where
     F: Fn(&str, &str, &str) -> (u16, String, String) + Send + Sync + 'static,
 {
@@ -54,7 +54,7 @@ where
                     _ => "Error",
                 };
                 let extra_hdr = if path == "/" {
-                    "Set-Cookie: A3=mockcookie; Path=/\r\n"
+                    "Set-Cookie: A3=testcookie; Path=/\r\n"
                 } else {
                     ""
                 };
@@ -383,7 +383,7 @@ async fn test_loopback_http_crumb_caching_batch_and_rate_limit() {
     let chart_h = chart_hits.clone();
     let search_h = search_hits.clone();
 
-    let base = start_mock_server(move |method, path, _body| {
+    let base = start_loopback_server(move |method, path, _body| {
         if path == "/" {
             return (404, "text/plain".to_string(), "cookie-seed".to_string());
         }
