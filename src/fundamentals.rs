@@ -5,7 +5,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::chart::encode_symbol;
+use crate::chart::{encode_symbol, validate_symbol};
 use crate::client::YahooClient;
 use crate::error::YfError;
 
@@ -343,6 +343,7 @@ pub async fn fetch_financial_statement_with_pretty(
     pretty: bool,
     timeout_secs: Option<u64>,
 ) -> Result<FinancialStatementTable, YfError> {
+    let symbol = validate_symbol(symbol)?;
     let url = client.query2_url(&format!(
         "/ws/fundamentals-timeseries/v1/finance/timeseries/{}",
         encode_symbol(symbol)

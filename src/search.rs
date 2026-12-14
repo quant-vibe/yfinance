@@ -4,6 +4,7 @@ use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::chart::validate_symbol;
 use crate::client::YahooClient;
 use crate::error::YfError;
 
@@ -163,9 +164,20 @@ pub async fn fetch_search(
     enable_fuzzy_query: bool,
     timeout_secs: Option<u64>,
 ) -> Result<SearchResult, YfError> {
+    if query.chars().any(char::is_control) {
+        return Err(YfError::InvalidQuery(
+            "Search query must be non-empty and free of control characters".to_string(),
+        ));
+    }
+    let trimmed_query = query.trim();
+    if trimmed_query.is_empty() {
+        return Err(YfError::InvalidQuery(
+            "Search query must be non-empty and free of control characters".to_string(),
+        ));
+    }
     let url = client.query2_url("/v1/finance/search");
     let params = vec![
-        ("q".to_string(), query.trim().to_string()),
+        ("q".to_string(), trimmed_query.to_string()),
         ("quotesCount".to_string(), max_results.to_string()),
         ("newsCount".to_string(), news_count.to_string()),
         ("listsCount".to_string(), lists_count.to_string()),
@@ -193,6 +205,7 @@ pub async fn fetch_ticker_news(
     count: usize,
     timeout_secs: Option<u64>,
 ) -> Result<Vec<Value>, YfError> {
+    let symbol = validate_symbol(symbol)?;
     let res = fetch_search(client, symbol, 1, count, 0, false, timeout_secs).await?;
     Ok(normalize_news_items(&res.news))
 }
