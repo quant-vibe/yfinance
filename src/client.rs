@@ -192,6 +192,7 @@ impl YahooClient {
 
         let mut builder = reqwest::Client::builder()
             .cookie_store(true)
+            .redirect(reqwest::redirect::Policy::none())
             .gzip(true)
             .default_headers(headers)
             .timeout(config.timeout)
